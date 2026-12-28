@@ -1,0 +1,482 @@
+"""Authenticated administration API and static single-page console."""
+
+import hmac
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+from .config import Config
+from .database import (
+    Account,
+    AutoReplyRule,
+    CardKey,
+    Database,
+    Notice,
+    OrderLog,
+    ProductRule,
+    stock,
+)
+from .delivery_service import DeliveryService
+from .notifier import Channel, notify, target
+from .xianyu_client import Event, GatewayClient, Identifier, MockClient
+
+WEB = Path(__file__).resolve().parent.parent / "web"
+CHINA = timezone(timedelta(hours=8))
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, allow_inf_nan=False
+    )
+
+
+class Product(Input):
+    item_id: Identifier
+    title: str = Field(min_length=1, max_length=100)
+    mode: Literal["fixed", "card"]
+    template: str = Field(min_length=1, max_length=4000)
+    threshold: int = Field(ge=0, le=1000000, default=5)
+    enabled: bool = True
+
+
+class Cards(Input):
+    item_id: Identifier
+    lines: str = Field(min_length=1, max_length=1024000)
+
+
+class Reply(Input):
+    id: int | None = Field(default=None, ge=1)
+    match: Literal["exact", "contains"]
+    keyword: str = Field(min_length=1, max_length=128)
+    answer: str = Field(min_length=1, max_length=2000)
+    enabled: bool = True
+
+
+class Settings(Input):
+    delay_min: float = Field(ge=0, le=600)
+    delay_max: float = Field(ge=0, le=600)
+    interval: float = Field(ge=0.1, le=600)
+    channel: Channel
+    endpoint: str = Field(default="", max_length=2048)
+    chat_id: str = Field(default="", max_length=128)
+
+
+class Login(Input):
+    cookie: str | None = Field(default=None, max_length=16384)
+
+
+class Resolve(Input):
+    order_id: str = Field(min_length=1, max_length=110)
+    action: Literal["confirm", "bind"]
+
+
+def create_app(config=None, client=None, workers=True):
+    @asynccontextmanager
+    async def lifespan(app):
+        cfg = config or Config.load()
+        db = Database(cfg)
+        service = None
+        try:
+            await db.start()
+            adapter = client or (MockClient() if cfg.mock else GatewayClient(cfg))
+            service = DeliveryService(db, adapter)
+            app.state.service = service
+            if workers:
+                await service.start()
+            else:
+                await service.probe(refresh=True)
+            yield
+        finally:
+            if service:
+                await service.stop()
+            await db.stop()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def secure(request, call_next):
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logging.error("request failed (%s)", type(exc).__name__)
+            response = JSONResponse({"detail": "操作失败，请检查服务状态"}, 500)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+        )
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse({"detail": "输入格式有误，请检查必填值、长度和范围"}, 422)
+
+    @app.exception_handler(SQLAlchemyError)
+    async def db_error(request, exc):
+        if isinstance(exc, IntegrityError):
+            return JSONResponse({"detail": "记录重复或不满足约束"}, 409)
+        logging.error("database error (%s)", type(exc).__name__)
+        return JSONResponse({"detail": "数据库操作异常，请核对记录后再试"}, 503)
+
+    @app.get("/")
+    async def index():
+        return FileResponse(WEB / "index.html")
+
+    @app.get("/healthz")
+    async def health():
+        async with app.state.service.db.session() as s:
+            await s.execute(select(1))
+        return {"ok": True}
+
+    def auth(request: Request):
+        expected = "Bearer " + request.app.state.service.db.config.admin_token
+        if not hmac.compare_digest(
+            request.headers.get("authorization", "").encode(), expected.encode()
+        ):
+            raise HTTPException(401, "管理员令牌无效")
+        return request.app.state.service
+
+    api = APIRouter(prefix="/api")
+    service_dep = Depends(auth)
+
+    @api.get("/dashboard")
+    async def dashboard(svc=service_dep):
+        start = (
+            datetime.now(CHINA)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+        async with svc.db.session() as s:
+            a = await s.get(Account, 1)
+            items = (
+                await s.scalars(select(ProductRule).order_by(ProductRule.item_id))
+            ).all()
+            counts = dict(
+                (
+                    await s.execute(
+                        select(CardKey.item_id, func.count())
+                        .where(CardKey.status == "unused")
+                        .group_by(CardKey.item_id)
+                    )
+                ).all()
+            )
+            jobs = (
+                await s.scalars(
+                    select(OrderLog)
+                    .where(OrderLog.status != "ignored")
+                    .order_by(OrderLog.created_at.desc())
+                    .limit(50)
+                )
+            ).all()
+            alerts = (
+                await s.scalars(select(Notice).order_by(Notice.id.desc()).limit(30))
+            ).all()
+            today = await s.scalar(
+                select(func.count())
+                .select_from(OrderLog)
+                .where(OrderLog.created_at >= start, OrderLog.mode != "reply")
+            )
+            pending = await s.scalar(
+                select(func.count())
+                .select_from(OrderLog)
+                .where(OrderLog.status.not_in(["sent", "ignored", "confirmed"]))
+            )
+            return {
+                "mock": svc.db.config.mock,
+                "online": svc.online,
+                "reason": svc.reason,
+                "today": today,
+                "pending": pending,
+                "stock": sum(counts.values()),
+                "settings": {
+                    "channel": a.channel,
+                    "configured": bool(a.endpoint),
+                    "cookie": bool(a.cookie),
+                    "delay_min": a.delay_min,
+                    "delay_max": a.delay_max,
+                    "interval": a.interval,
+                },
+                "products": [
+                    {
+                        "item_id": p.item_id,
+                        "title": p.title,
+                        "mode": p.mode,
+                        "enabled": p.enabled,
+                        "threshold": p.threshold,
+                        "stock": counts.get(p.item_id, 0),
+                    }
+                    for p in items
+                ],
+                "jobs": [job_view(j) for j in jobs],
+                "notices": [
+                    {
+                        "message": n.message,
+                        "status": n.status,
+                        "created_at": n.created_at,
+                    }
+                    for n in alerts
+                ],
+            }
+
+    def job_view(j):
+        return {
+            "order_id": j.order_id,
+            "item_id": j.item_id,
+            "buyer_id": j.buyer_id,
+            "mode": j.mode,
+            "status": j.status,
+            "attempts": j.attempts,
+            "created_at": j.created_at,
+            "due": j.due,
+            "finished_at": j.finished_at,
+        }
+
+    @api.get("/pending")
+    async def pending(offset: int = 0, svc=service_dep):
+        async with svc.db.session() as s:
+            rows = await s.scalars(
+                select(OrderLog)
+                .where(OrderLog.status.not_in(["sent", "ignored", "confirmed"]))
+                .order_by(OrderLog.created_at)
+                .offset(max(0, offset))
+                .limit(50)
+            )
+            return [job_view(row) for row in rows]
+
+    @api.post("/resolve")
+    async def resolve(data: Resolve, svc=service_dep):
+        async with svc.db.write() as s:
+            job = await s.get(OrderLog, data.order_id)
+            if not job:
+                raise HTTPException(404, "未找到订单")
+            if job.status == "review" and data.action == "confirm":
+                job.status = "confirmed"
+                job.finished_at = time.time()
+            elif job.status == "unmapped" and data.action == "bind":
+                rule = await s.get(ProductRule, job.item_id)
+                if not rule or not rule.enabled:
+                    raise HTTPException(409, "请先启用对应商品")
+                job.mode, job.body, job.status = rule.mode, rule.template, "queued"
+            else:
+                raise HTTPException(409, "状态已变化，请刷新")
+        return {"ok": True}
+
+    @api.get("/products/{item_id}")
+    async def product(item_id: Identifier, svc=service_dep):
+        async with svc.db.session() as s:
+            p = await s.get(ProductRule, item_id)
+            if not p:
+                raise HTTPException(404, "未找到商品")
+            return {"template": svc.db.open(p.template)}
+
+    @api.put("/products")
+    async def save_product(data: Product, svc=service_dep):
+        if data.template.count("{card}") != int(data.mode == "card"):
+            raise HTTPException(422, "卡密模板必须恰含一个 {card}，固定话术不能包含它")
+        async with svc.db.write() as s:
+            p = await s.get(ProductRule, data.item_id)
+            if not p:
+                p = ProductRule(item_id=data.item_id)
+            p.mode, p.title, p.threshold, p.enabled = (
+                data.mode,
+                data.title,
+                data.threshold,
+                data.enabled,
+            )
+            p.template = svc.db.seal(data.template)
+            s.add(p)
+            if await stock(s, p.item_id) >= p.threshold:
+                p.low = False
+        return {"ok": True}
+
+    def card_query(item_id, status):
+        q = select(CardKey).where(CardKey.item_id == item_id)
+        if status != "all":
+            q = q.where(CardKey.status == status)
+        return q.order_by(CardKey.id.desc())
+
+    @api.get("/cards")
+    async def cards(
+        item_id: Identifier,
+        status: Literal["all", "used", "unused"] = "all",
+        offset: int = 0,
+        svc=service_dep,
+    ):
+        async with svc.db.session() as s:
+            rows = await s.scalars(
+                card_query(item_id, status).offset(max(0, offset)).limit(50)
+            )
+            return [
+                {
+                    "id": c.id,
+                    "status": c.status,
+                    "order_id": c.order_id,
+                    "buyer_id": c.buyer_id,
+                    "used_at": c.used_at,
+                }
+                for c in rows
+            ]
+
+    @api.post("/cards")
+    async def add_cards(data: Cards, svc=service_dep):
+        lines = [line.strip() for line in data.lines.splitlines() if line.strip()]
+        if not 1 <= len(lines) <= 2000 or any(len(line) > 512 for line in lines):
+            raise HTTPException(422, "每次导入 1–2000 行，每行最多 512 字符")
+        async with svc.db.write() as s:
+            p = await s.get(ProductRule, data.item_id)
+            if not p or p.mode != "card":
+                raise HTTPException(409, "请选择卡密商品")
+            count = await svc.db.add_cards(s, p.item_id, lines)
+        return {"added": count, "duplicates": len(lines) - count}
+
+    @api.post("/cards/export")
+    async def export(
+        item_id: Identifier,
+        status: Literal["all", "used", "unused"] = "unused",
+        svc=service_dep,
+    ):
+        async def stream():
+            async with svc.db.session() as s:
+                records = await s.stream_scalars(
+                    card_query(item_id, status).execution_options(yield_per=100)
+                )
+                async for row in records:
+                    yield svc.db.open(row.secret) + "\n"
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/plain",
+            headers={
+                "Content-Disposition": f'attachment; filename="{item_id}-{status}.txt"'
+            },
+        )
+
+    @api.get("/replies")
+    async def replies(svc=service_dep):
+        async with svc.db.session() as s:
+            rows = await s.scalars(select(AutoReplyRule).order_by(AutoReplyRule.id))
+            return [
+                {
+                    "id": r.id,
+                    "keyword": r.keyword,
+                    "match": r.match,
+                    "enabled": r.enabled,
+                    "answer": svc.db.open(r.answer),
+                }
+                for r in rows
+            ]
+
+    @api.put("/replies")
+    async def save_reply(data: Reply, svc=service_dep):
+        async with svc.db.write() as s:
+            r = await s.get(AutoReplyRule, data.id) if data.id else AutoReplyRule()
+            if not r:
+                raise HTTPException(404, "规则不存在")
+            r.keyword, r.match, r.enabled = data.keyword, data.match, data.enabled
+            r.answer = svc.db.seal(data.answer)
+            s.add(r)
+        return {"ok": True}
+
+    @api.delete("/replies/{rid}")
+    async def remove_reply(rid: int, svc=service_dep):
+        async with svc.db.write() as s:
+            r = await s.get(AutoReplyRule, rid)
+            if r:
+                await s.delete(r)
+        return {"ok": True}
+
+    @api.put("/settings")
+    async def settings(data: Settings, svc=service_dep):
+        if data.delay_min > data.delay_max:
+            raise HTTPException(422, "最小延时不能大于最大延时")
+        async with svc.db.write() as s:
+            a = await s.get(Account, 1)
+            endpoint = chat = ""
+            if data.channel != "off":
+                endpoint = data.endpoint
+                chat = data.chat_id if data.channel == "telegram" else ""
+                if a.channel == data.channel:
+                    endpoint = endpoint or svc.db.open(a.endpoint)
+                    chat = chat or svc.db.open(a.chat_id)
+                try:
+                    target(data.channel, endpoint, chat, "test")
+                except (ValueError, UnicodeError):
+                    raise HTTPException(
+                        422, "通知地址或凭据格式无效，请填写完整信息"
+                    ) from None
+            e, c = svc.db.seal(endpoint), svc.db.seal(chat)
+            if (data.channel, endpoint, chat) != (
+                a.channel,
+                svc.db.open(a.endpoint),
+                svc.db.open(a.chat_id),
+            ):
+                await s.execute(
+                    update(Notice)
+                    .where(Notice.status == "pending")
+                    .values(status="local")
+                )
+            a.delay_min, a.delay_max, a.interval = (
+                data.delay_min,
+                data.delay_max,
+                data.interval,
+            )
+            a.channel, a.endpoint, a.chat_id = data.channel, e, c
+        return {"ok": True}
+
+    @api.post("/notify/test")
+    async def test_notice(svc=service_dep):
+        async with svc.db.session() as s:
+            a = await s.get(Account, 1)
+        if a.channel == "off":
+            raise HTTPException(409, "请先保存通知渠道")
+        if not await notify(
+            a.channel,
+            svc.db.open(a.endpoint),
+            svc.db.open(a.chat_id),
+            "Harvey · 通知测试",
+        ):
+            raise HTTPException(502, "通知未确认，请核对渠道和网络")
+        return {"ok": True}
+
+    @api.post("/account")
+    async def login(data: Login, svc=service_dep):
+        if data.cookie and ("\n" in data.cookie or "\r" in data.cookie):
+            raise HTTPException(422, "Cookie 应为单行")
+        await svc.probe(refresh=True, cookie=data.cookie)
+        return {"online": svc.online, "reason": svc.reason}
+
+    @api.post("/mock/event")
+    async def simulate(data: Event, svc=service_dep):
+        if not svc.db.config.mock:
+            raise HTTPException(404)
+        if not svc.online:
+            raise HTTPException(409, "当前已暂停，请先恢复心跳")
+        return {"result": await svc.submit(data)}
+
+    @api.post("/mock/offline")
+    async def disconnect(svc=service_dep):
+        if not svc.db.config.mock:
+            raise HTTPException(404)
+        await svc.probe(refresh=True, blocked=True)
+        return {"online": svc.online}
+
+    app.include_router(api)
+    app.mount("/web", StaticFiles(directory=WEB), name="web")
+    return app
+
+
+app = create_app()

@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Harvey · 自动发货</title>
+    <link rel="stylesheet" href="/web/styles.css" />
+    <script src="/web/app.js" defer></script>
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" hidden>
+      <symbol id="logo" viewBox="0 0 36 36">
+        <rect width="36" height="36" rx="11" fill="#174e42" />
+        <path
+          d="M10 10v16m16-16v16M10 18h6l4-5m6 5h-6l-4 5"
+          fill="none"
+          stroke="#cdff9d"
+          stroke-width="3.5"
+          stroke-linecap="round"
+        />
+      </symbol>
+      <symbol id="grid" viewBox="0 0 24 24">
+        <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />
+      </symbol>
+      <symbol id="cube" viewBox="0 0 24 24">
+        <path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5" />
+      </symbol>
+      <symbol id="card" viewBox="0 0 24 24">
+        <rect x="2" y="5" width="20" height="14" rx="3" />
+        <path d="M2 10h20M6 15h4" />
+      </symbol>
+      <symbol id="msg" viewBox="0 0 24 24">
+        <path
+          d="M21 15a3 3 0 0 1-3 3h-8l-6 4v-4a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h13a3 3 0 0 1 3 3zM7 8h9M7 13h6"
+        />
+      </symbol>
+      <symbol id="tune" viewBox="0 0 24 24">
+        <path d="M3 7h4m6 0h8M3 17h9m6 0h3" />
+        <circle cx="10" cy="7" r="3" />
+        <circle cx="15" cy="17" r="3" />
+      </symbol>
+    </svg>
+    <div id="toast" role="status" hidden></div>
+    <div id="login" class="min-h-screen grid place-items-center px-5">
+      <form id="auth" class="panel w-full max-w-sm">
+        <div class="brand">
+          <svg><use href="#logo" /></svg>Harvey
+        </div>
+        <h1 class="mt-8">登录发货后台</h1>
+        <p>输入部署时设置的 ADMIN_TOKEN。刷新页面后需重新登录。</p>
+        <label
+          >管理员令牌<input
+            name="token"
+            type="password"
+            required
+            autocomplete="current-password"
+            autofocus
+        /></label>
+        <button class="primary w-full">进入工作台</button>
+      </form>
+    </div>
+    <div id="console" hidden>
+      <aside>
+        <div class="brand">
+          <svg><use href="#logo" /></svg>Harvey
+        </div>
+        <nav aria-label="主导航">
+          <button data-view="home" class="active">
+            <svg><use href="#grid" /></svg>工作台
+          </button>
+          <button data-view="products">
+            <svg><use href="#cube" /></svg>商品规则
+          </button>
+          <button data-view="cards">
+            <svg><use href="#card" /></svg>卡密库存
+          </button>
+          <button data-view="replies">
+            <svg><use href="#msg" /></svg>自动回复
+          </button>
+          <button data-view="settings">
+            <svg><use href="#tune" /></svg>系统设置
+          </button>
+        </nav>
+        <button id="logout" class="quiet">退出登录</button>
+      </aside>
+      <main>
+        <header class="bar">
+          <div>
+            <div class="eyebrow">HARVEY / AUTO DELIVERY</div>
+            <h1 id="heading">工作台</h1>
+          </div>
+          <div class="actions">
+            <span id="mode" class="tag"></span><button id="refresh">刷新</button
+            ><button id="simulate" class="primary" hidden>＋ 模拟新订单</button>
+          </div>
+        </header>
+        <div id="banner" hidden></div>
+        <section id="home">
+          <div class="grid gap-4 grid-cols-2 xl:grid-cols-4 mb-5">
+            <article class="panel hero">
+              <span>账号状态</span><strong id="online">—</strong
+              ><small id="reason"></small>
+            </article>
+            <article class="panel">
+              <span>今日出单</span><strong id="today">0</strong
+              ><small>北京时间 · 已付款订单</small>
+            </article>
+            <article class="panel">
+              <span>可用卡密</span><strong id="stock">0</strong
+              ><small id="shortage"></small>
+            </article>
+            <article class="panel">
+              <span>待处理</span><strong id="pending">0</strong
+              ><small>含待发、缺货、待核对</small>
+            </article>
+          </div>
+          <div class="panel mb-5">
+            <div class="bar">
+              <h2>发货与回复记录</h2>
+              <div class="actions">
+                <button id="recent" class="active">最近 50 条</button
+                ><button id="waiting">待处理</button>
+              </div>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>收单时间</th>
+                    <th>订单 / 消息号</th>
+                    <th>商品 ID</th>
+                    <th>交付方式</th>
+                    <th>尝试</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="orders"></tbody>
+              </table>
+            </div>
+            <div id="pageJobs" class="actions mt-3" hidden>
+              <button id="prevJob">上一页</button
+              ><button id="nextJob">下一页</button>
+            </div>
+          </div>
+          <div class="grid gap-5 lg:grid-cols-2">
+            <div class="panel">
+              <div class="bar">
+                <h2>库存概览</h2>
+                <button data-view="cards" class="quiet">管理库存 →</button>
+              </div>
+              <div id="stockList"></div>
+            </div>
+            <div class="panel">
+              <div class="bar">
+                <h2>通知中心</h2>
+                <button data-view="settings" class="quiet">通知设置 →</button>
+              </div>
+              <div id="alerts" class="max-h-80 overflow-auto"></div>
+            </div>
+          </div>
+        </section>
+        <section id="products" hidden>
+          <div class="split">
+            <div class="panel">
+              <h2>商品列表</h2>
+              <p>停用后，新订单进入待绑定。已收订单沿用收单时的模板。</p>
+              <div id="productList"></div>
+            </div>
+            <form id="product" class="panel">
+              <div class="bar">
+                <h2>编辑商品</h2>
+                <button type="reset">新商品</button>
+              </div>
+              <label
+                >商品 ID<input
+                  name="item_id"
+                  placeholder="数字、英文、短横线或下划线"
+                  required
+                  maxlength="96"
+              /></label>
+              <label
+                >商品名称<input name="title" required maxlength="100"
+              /></label>
+              <div class="pair">
+                <label
+                  >交付方式<select name="mode">
+                    <option value="card">卡密池</option>
+                    <option value="fixed">固定内容</option>
+                  </select></label
+                >
+                <label
+                  >低库存阈值<input
+                    name="threshold"
+                    type="number"
+                    value="5"
+                    min="0"
+                    max="1000000"
+                    required
+                /></label>
+              </div>
+              <label
+                >发货模板<textarea
+                  name="template"
+                  rows="5"
+                  required
+                  maxlength="4000"
+                >
+感谢购买，您的卡密为 {card}</textarea>
+              </label>
+              <p>
+                卡密模式请保留一个 {card} 占位符。固定内容可直接填写话术和链接。
+              </p>
+              <div id="risk" role="status" hidden></div>
+              <label class="check"
+                ><input type="checkbox" name="enabled" checked />启用商品</label
+              ><button class="primary">保存商品</button>
+            </form>
+          </div>
+        </section>
+        <section id="cards" hidden>
+          <div class="panel mb-5">
+            <h2>选择商品</h2>
+            <div class="pair">
+              <label>商品<select id="pool"></select></label
+              ><label
+                >卡密状态<select id="filter">
+                  <option value="all">全部状态</option>
+                  <option value="unused">未使用</option>
+                  <option value="used">已绑定</option>
+                </select></label
+              >
+            </div>
+            <div class="actions">
+              <button id="download">导出筛选结果</button
+              ><button id="import" class="primary">批量导入</button>
+            </div>
+            <p>
+              已绑定表示卡密已分配给订单，实际送达情况请查看工作台。导出包含完整卡密。
+            </p>
+          </div>
+          <div class="panel">
+            <h2>库存明细</h2>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>卡密编号</th>
+                    <th>状态</th>
+                    <th>订单号</th>
+                    <th>买家 ID</th>
+                    <th>绑定时间</th>
+                  </tr>
+                </thead>
+                <tbody id="cardRows"></tbody>
+              </table>
+            </div>
+            <div class="actions mt-4">
+              <button id="previous">上一页</button
+              ><button id="next">下一页</button>
+            </div>
+          </div>
+        </section>
+        <section id="replies" hidden>
+          <div class="split">
+            <div class="panel">
+              <div class="bar">
+                <h2>关键词规则</h2>
+                <button id="tryReply" hidden>模拟买家消息</button>
+              </div>
+              <p>先精确，再包含。同类按创建顺序选第一条，忽略英文大小写。</p>
+              <div id="replyList"></div>
+            </div>
+            <form class="panel" id="reply">
+              <div class="bar">
+                <h2>编辑回复</h2>
+                <button type="reset">新规则</button>
+              </div>
+              <input type="hidden" name="id" />
+              <label
+                >关键词<input
+                  name="keyword"
+                  placeholder="例如：有效期"
+                  required
+                  maxlength="128"
+              /></label>
+              <label
+                >匹配方式<select name="match">
+                  <option value="exact">精确匹配</option>
+                  <option value="contains">包含匹配</option>
+                </select></label
+              >
+              <label
+                >自动回复<textarea
+                  name="answer"
+                  rows="5"
+                  maxlength="2000"
+                  required
+                ></textarea>
+              </label>
+              <label class="check"
+                ><input type="checkbox" name="enabled" checked />启用规则</label
+              ><button class="primary">保存规则</button>
+            </form>
+          </div>
+        </section>
+        <section id="settings" hidden>
+          <div class="split">
+            <form id="prefs" class="panel">
+              <h2>发送节奏</h2>
+              <div class="pair">
+                <label
+                  >最小延时 / 秒<input
+                    name="delay_min"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="600"
+                    required
+                /></label>
+                <label
+                  >最大延时 / 秒<input
+                    name="delay_max"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="600"
+                    required
+                /></label>
+              </div>
+              <label
+                >两次发送最小间隔 / 秒<input
+                  name="interval"
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  max="600"
+                  required
+              /></label>
+              <h2 class="mt-7">通知渠道</h2>
+              <label
+                >推送方式<select name="channel">
+                  <option value="off">仅本地记录</option>
+                  <option value="telegram">Telegram Bot</option>
+                  <option value="bark">Bark</option>
+                  <option value="wecom">企业微信机器人</option>
+                  <option value="webhook">通用 Webhook</option>
+                </select></label
+              >
+              <label id="endpointLine"
+                >HTTPS 地址 / Bot Token<input
+                  name="endpoint"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="同一渠道留空保留原值"
+              /></label>
+              <label id="chatLine"
+                >Telegram Chat ID<input
+                  name="chat_id"
+                  autocomplete="off"
+                  placeholder="留空保留原值"
+              /></label>
+              <p id="channelHint"></p>
+              <div class="actions">
+                <button class="primary">保存设置</button
+                ><button id="test" type="button">测试已保存渠道</button>
+              </div>
+            </form>
+            <form class="panel" id="account">
+              <h2>登录状态</h2>
+              <p id="cookieHint"></p>
+              <label
+                >更新 Cookie<input
+                  type="password"
+                  name="cookie"
+                  autocomplete="off"
+                  maxlength="16384"
+                  placeholder="留空仅重新检测"
+              /></label>
+              <div class="actions">
+                <button class="primary">更新并检测</button
+                ><button id="clear" type="button">清除 Cookie</button
+                ><button id="offline" type="button" hidden>模拟掉线</button>
+              </div>
+              <p>
+                账号或网关异常会暂停新发送。确认账号恢复后，再点“更新并检测”。请勿在同一数据库切换卖家。
+              </p>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+    <dialog id="modal">
+      <form id="event">
+        <div class="bar">
+          <h2 id="eventTitle">模拟新订单</h2>
+          <button type="button" data-close>关闭</button>
+        </div>
+        <p>只消耗模拟库存。若已启用通知，将向所选渠道发送带模拟标识的提醒。</p>
+        <label>商品<select name="item_id" required></select></label>
+        <label
+          >买家 ID<input name="buyer_id" value="demo-buyer" required
+        /></label>
+        <label
+          >订单号 / 消息号<input name="reference" required maxlength="96"
+        /></label>
+        <label id="messageLine" hidden
+          >买家消息<input name="text" value="怎么发货"
+        /></label>
+        <button class="primary w-full">提交模拟事件</button>
+      </form>
+    </dialog>
+    <dialog id="importModal">
+      <form id="addCards">
+        <div class="bar">
+          <h2>批量导入</h2>
+          <button type="button" data-close>关闭</button>
+        </div>
+        <p id="importHint"></p>
+        <label
+          >每行一条，最多 2,000 条<textarea
+            name="lines"
+            rows="9"
+            required
+            autocomplete="off"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <button class="primary w-full">确认导入</button>
+      </form>
+    </dialog>
+  </body>
+</html>

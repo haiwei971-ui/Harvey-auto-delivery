@@ -1,0 +1,12 @@
+**
+!requirements.txt
+!app/
+!app/*.py
+!web/
+!web/*.html
+!web/*.css
+!web/*.js
+!LICENSE
+
+**/__pycache__/
+**/*.pyc

@@ -1,0 +1,65 @@
+name: delivery-checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip check
+      - run: node --check web/app.js
+      - name: Run tests and reject an empty suite
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          if suite.countTestCases() == 0:
+              raise SystemExit("No tests discovered")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(not result.wasSuccessful() or result.testsRun == len(result.skipped))
+          PY
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, simulate a sale and check persistence
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          token=$(openssl rand -hex 32)
+          echo "::add-mask::$token"
+          sed -i "s/^ADMIN_TOKEN=.*/ADMIN_TOKEN=$token/" .env
+          trap 'docker compose down -v' EXIT
+          docker compose config --quiet
+          docker compose up --build -d --wait --wait-timeout 120
+          api() { curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/json" "http://127.0.0.1:8000/api/$1" "${@:2}"; }
+          event='{"kind":"paid","item_id":"demo-card","order_id":"ci-1","buyer_id":"ci"}'
+          api mock/event -d "$event" | jq -e '.result == "queued"'
+          for i in $(seq 1 20); do
+            if api dashboard | jq -e '.jobs[0].status == "sent"'; then break; fi
+            sleep 1
+          done
+          api dashboard | jq -e '.mock and .stock == 4 and .jobs[0].status == "sent" and (.notices|length >= 2)'
+          docker compose up -d --force-recreate --wait --wait-timeout 120
+          api mock/event -d "$event" | jq -e '.result == "duplicate"'
+          api dashboard | jq -e '.stock == 4 and .jobs[0].attempts == 1'

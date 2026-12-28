@@ -1,0 +1,360 @@
+"""SQLite-backed queue. External I/O always happens outside a write transaction."""
+
+import asyncio
+import logging
+import random
+import time
+from logging.handlers import RotatingFileHandler
+
+from sqlalchemy import select
+
+from .database import (
+    Account,
+    AutoReplyRule,
+    CardKey,
+    Database,
+    Notice,
+    OrderLog,
+    ProductRule,
+    stock,
+)
+from .notifier import notify
+from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
+
+
+async def note(s, message):
+    account = await s.get(Account, 1)
+    s.add(
+        Notice(
+            message=message, status="local" if account.channel == "off" else "pending"
+        )
+    )
+
+
+class DeliveryService:
+    def __init__(self, db: Database, client: XianyuClient):
+        self.db = db
+        self.client = client
+        self.online = False
+        self.reason = "正在检测"
+        self.generation = 0
+        self.control = asyncio.Lock()
+        self.dispatch = asyncio.Lock()
+        self.tasks = []
+        self.logger = logging.Logger("delivery")
+        handler = RotatingFileHandler(
+            db.root / "delivery.log",
+            maxBytes=2_000_000,
+            backupCount=4,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        self.logger.addHandler(handler)
+
+    async def start(self):
+        await self.probe(refresh=True)
+        for fn, interval in [
+            (self.probe, self.db.config.heartbeat_seconds),
+            (self.poll, 2),
+            (self.step, 0.4),
+            (self.push, 0.8),
+        ]:
+            if fn == self.poll and self.db.config.mock:
+                continue
+            self.tasks.append(
+                asyncio.create_task(self.loop(fn, interval), name=fn.__name__)
+            )
+
+    async def stop(self):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.client.close()
+        for h in self.logger.handlers:
+            h.close()
+
+    async def loop(self, fn, interval):
+        failures = 0
+        if fn == self.probe:
+            await asyncio.sleep(interval)
+        while True:
+            try:
+                busy = await fn()
+                failures = 0
+                await asyncio.sleep(0.02 if busy else interval)
+            except Exception as exc:
+                failures = min(failures + 1, 6)
+                self.logger.error("task=%s error=%s", fn.__name__, type(exc).__name__)
+                await asyncio.sleep(2**failures)
+
+    async def pause(self, reason):
+        changed = self.online or self.reason == "正在检测"
+        self.online = False
+        self.reason = reason
+        self.generation += 1
+        if changed:
+            self.logger.warning("paused")
+            async with self.db.write() as s:
+                await note(s, "任务暂停 · " + reason)
+
+    async def probe(self, refresh=False, cookie=None, blocked=None):
+        async with self.control:
+            if not self.online and not refresh:
+                return
+            if refresh:
+                self.generation += 1
+                self.online = False
+                self.reason = "正在检测"
+                if isinstance(self.client, MockClient):
+                    self.client.intercepted = bool(blocked)
+                if cookie is not None:
+                    async with self.db.write() as s:
+                        (await s.get(Account, 1)).cookie = self.db.seal(cookie)
+            try:
+                async with self.db.session() as s:
+                    account = await s.get(Account, 1)
+                    current = self.db.open(account.cookie)
+                if not self.db.config.mock and not (
+                    self.db.config.gateway and self.db.config.gateway_token
+                ):
+                    await self.pause("未配置授权网关")
+                    return
+                await asyncio.wait_for(self.client.heartbeat(current), 12)
+            except Offline:
+                await self.pause("登录失效、未登录或平台拦截，请核对账号")
+            except Exception:
+                await self.pause("心跳未确认，请检查网络并重新检测")
+            else:
+                self.online = True
+                self.reason = "模拟在线" if self.db.config.mock else "网关在线"
+
+    async def poll(self):
+        if not self.online:
+            return
+        version = self.generation
+        async with self.db.session() as s:
+            a = await s.get(Account, 1)
+            cookie, cursor = self.db.open(a.cookie), self.db.open(a.cursor)
+        try:
+            batch = await asyncio.wait_for(self.client.poll(cookie, cursor), 15)
+        except Offline:
+            async with self.control:
+                if version == self.generation:
+                    await self.pause("事件监听遇到登录失效或拦截")
+            return
+        except Exception:
+            async with self.control:
+                if version == self.generation:
+                    await self.pause("监听失败，请检查网关和事件格式")
+            return
+        async with self.control:
+            if version != self.generation or not self.online:
+                return
+            async with self.db.write() as s:
+                for evt in batch.events:
+                    await self.ingest(s, evt)
+                (await s.get(Account, 1)).cursor = self.db.seal(batch.cursor)
+
+    async def submit(self, evt: Event):
+        async with self.db.write() as s:
+            return await self.ingest(s, evt)
+
+    async def ingest(self, s, evt):
+        key = evt.order_id if evt.kind == "paid" else "reply:" + evt.message_id
+        old = await s.get(OrderLog, key)
+        if old:
+            if (old.item_id, old.buyer_id) != (evt.item_id, evt.buyer_id):
+                await note(s, "重复事件的商品或买家不一致，已拦截，请核对")
+                return "conflict"
+            return "duplicate"
+        account = await s.get(Account, 1)
+        state = "queued"
+        if evt.kind == "paid":
+            product = await s.get(ProductRule, evt.item_id)
+            if product and product.enabled:
+                mode, body = product.mode, product.template
+            else:
+                state, mode, body = "unmapped", "unmapped", ""
+                await note(s, f"新付款 · 商品 {evt.item_id} 无启用规则，请核对")
+            if state == "queued":
+                await note(s, f"收到付款 · 商品 {evt.item_id}")
+        else:
+            rules = (
+                await s.scalars(
+                    select(AutoReplyRule)
+                    .where(AutoReplyRule.enabled.is_(True))
+                    .order_by(AutoReplyRule.match.desc(), AutoReplyRule.id)
+                )
+            ).all()
+            text = evt.text.strip().casefold()
+            rule = next(
+                (
+                    r
+                    for r in rules
+                    if (
+                        text == r.keyword.casefold()
+                        if r.match == "exact"
+                        else r.keyword.casefold() in text
+                    )
+                ),
+                None,
+            )
+            mode, body = "reply", rule.answer if rule else ""
+            if not rule:
+                state = "ignored"
+        delay = random.uniform(account.delay_min, account.delay_max)
+        s.add(
+            OrderLog(
+                order_id=key,
+                item_id=evt.item_id,
+                buyer_id=evt.buyer_id,
+                mode=mode,
+                body=body,
+                status=state,
+                due=time.time() + delay,
+            )
+        )
+        await s.flush()
+        return state
+
+    async def claim(self):
+        async with self.db.write() as s:
+            now = time.time()
+            a = await s.get(Account, 1)
+            if a.last_attempt + a.interval > now:
+                return
+            job = await s.scalar(
+                select(OrderLog)
+                .where(OrderLog.status == "queued", OrderLog.due <= now)
+                .order_by(OrderLog.due, OrderLog.created_at)
+                .limit(1)
+            )
+            if not job:
+                return
+            body = self.db.open(job.body)
+            if job.mode == "card":
+                card = await s.scalar(
+                    select(CardKey).where(CardKey.order_id == job.order_id)
+                )
+                if card is None:
+                    card = await s.scalar(
+                        select(CardKey)
+                        .where(
+                            CardKey.item_id == job.item_id, CardKey.status == "unused"
+                        )
+                        .order_by(CardKey.id)
+                        .limit(1)
+                    )
+                    rule = await s.get(ProductRule, job.item_id)
+                    if card is None:
+                        job.status = "empty"
+                        await note(s, f"商品 {job.item_id} 已缺货，补货后自动继续")
+                        rule.low = True
+                        return
+                    card.status, card.order_id, card.buyer_id, card.used_at = (
+                        "used",
+                        job.order_id,
+                        job.buyer_id,
+                        now,
+                    )
+                    await s.flush()
+                    left = await stock(s, job.item_id)
+                    if left < rule.threshold and not rule.low:
+                        rule.low = True
+                        await note(
+                            s,
+                            f"库存不足 · 商品 {job.item_id} 剩 {left} 张，阈值 {rule.threshold}",
+                        )
+                if card.buyer_id != job.buyer_id or card.item_id != job.item_id:
+                    raise ValueError("卡密绑定异常")
+                body = body.replace("{card}", self.db.open(card.secret))
+            job.status = "sending"
+            job.attempts += 1
+            a.last_attempt = time.time()
+            return job, self.db.open(a.cookie), body
+
+    async def step(self):
+        async with self.dispatch:
+            async with self.control:
+                if not self.online:
+                    return
+                version = self.generation
+                claimed = await self.claim()
+                if not claimed:
+                    return
+            job, cookie, body = claimed
+            state = "review"
+            try:
+                await asyncio.wait_for(
+                    self.client.send(
+                        cookie, job.order_id, job.item_id, job.buyer_id, body
+                    ),
+                    15,
+                )
+                state = "sent"
+            except NotSent:
+                if job.attempts < 4:
+                    state = "queued"
+            except Offline:
+                async with self.control:
+                    if version == self.generation:
+                        await self.pause("发送时登录失效或平台拦截")
+            except Exception as exc:
+                self.logger.warning("unconfirmed=%s", type(exc).__name__)
+            # Never call send again because a local ACK write failed.
+            for attempt in range(4):
+                try:
+                    async with self.db.write() as s:
+                        current = await s.get(OrderLog, job.order_id)
+                        if current.status != "sending":
+                            return
+                        current.status = state
+                        if state == "sent":
+                            current.finished_at = time.time()
+                        elif state == "queued":
+                            current.due = time.time() + 2**job.attempts
+                        else:
+                            await note(
+                                s, f"发送待核对 · 商品 {job.item_id}，已停止自动重发"
+                            )
+                    self.logger.info(
+                        "mode=%s status=%s attempt=%d", job.mode, state, job.attempts
+                    )
+                    return True
+                except Exception:
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(0.1 * 2**attempt)
+
+    async def push(self):
+        async with self.db.session() as s:
+            n = await s.scalar(
+                select(Notice)
+                .where(Notice.status == "pending", Notice.due <= time.time())
+                .order_by(Notice.id)
+                .limit(1)
+            )
+            if not n:
+                return
+            a = await s.get(Account, 1)
+            channel, endpoint, chat_id = (
+                a.channel,
+                self.db.open(a.endpoint),
+                self.db.open(a.chat_id),
+            )
+        marker = "【模拟】" if self.db.config.mock else "【Harvey】"
+        ok = await notify(channel, endpoint, chat_id, marker + n.message)
+        async with self.db.write() as s:
+            current = await s.get(Notice, n.id)
+            if current.status != "pending":
+                return
+            current.attempts += 1
+            if ok:
+                current.status = "sent"
+            elif channel == "off":
+                current.status = "local"
+            elif current.attempts >= 4:
+                current.status = "failed"
+            else:
+                current.due = time.time() + 2**current.attempts
+        return True

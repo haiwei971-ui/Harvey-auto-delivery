@@ -1,0 +1,269 @@
+"""Durable jobs, inventory and transactional outbox. One database per mode."""
+
+import fcntl
+import hashlib
+import hmac
+import os
+import time
+from contextlib import asynccontextmanager
+
+from cryptography.fernet import Fernet
+from sqlalchemy import (
+    CheckConstraint,
+    Index,
+    UniqueConstraint,
+    event,
+    func,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from .config import Config
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Account(Base):
+    __tablename__ = "account"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    check_key: Mapped[str]
+    cookie: Mapped[str] = mapped_column(default="")
+    channel: Mapped[str] = mapped_column(default="off")
+    endpoint: Mapped[str] = mapped_column(default="")
+    chat_id: Mapped[str] = mapped_column(default="")
+    delay_min: Mapped[float] = mapped_column(default=3)
+    delay_max: Mapped[float] = mapped_column(default=8)
+    interval: Mapped[float] = mapped_column(default=1)
+    cursor: Mapped[str] = mapped_column(default="")
+    last_attempt: Mapped[float] = mapped_column(default=0)
+
+
+class ProductRule(Base):
+    __tablename__ = "products"
+    item_id: Mapped[str] = mapped_column(primary_key=True)
+    title: Mapped[str]
+    mode: Mapped[str]
+    template: Mapped[str]
+    threshold: Mapped[int] = mapped_column(default=5)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    low: Mapped[bool] = mapped_column(default=False)
+    __table_args__ = (CheckConstraint("mode IN ('card','fixed')"),)
+
+
+class CardKey(Base):
+    __tablename__ = "cards"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[str]
+    secret: Mapped[str]
+    fingerprint: Mapped[str] = mapped_column(unique=True)
+    status: Mapped[str] = mapped_column(default="unused")
+    order_id: Mapped[str | None] = mapped_column(unique=True)
+    buyer_id: Mapped[str | None]
+    used_at: Mapped[float | None]
+    __table_args__ = (
+        Index("pool", "item_id", "status", "id"),
+        CheckConstraint(
+            "(status='unused' AND order_id IS NULL AND buyer_id IS NULL AND used_at IS NULL) OR "
+            "(status='used' AND order_id IS NOT NULL AND buyer_id IS NOT NULL AND used_at IS NOT NULL)"
+        ),
+    )
+
+
+class OrderLog(Base):
+    __tablename__ = "jobs"
+    # 'reply:' is reserved. Platform IDs cannot contain ':'.
+    order_id: Mapped[str] = mapped_column(primary_key=True)
+    item_id: Mapped[str]
+    buyer_id: Mapped[str]
+    mode: Mapped[str]
+    body: Mapped[str]
+    status: Mapped[str]
+    attempts: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[float] = mapped_column(default=time.time, index=True)
+    due: Mapped[float]
+    finished_at: Mapped[float | None]
+    __table_args__ = (Index("due_jobs", "status", "due"),)
+
+
+class AutoReplyRule(Base):
+    __tablename__ = "replies"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    keyword: Mapped[str]
+    match: Mapped[str]
+    answer: Mapped[str]
+    enabled: Mapped[bool] = mapped_column(default=True)
+    __table_args__ = (UniqueConstraint("keyword", "match"),)
+
+
+class Notice(Base):
+    __tablename__ = "notices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message: Mapped[str]
+    status: Mapped[str]
+    created_at: Mapped[float] = mapped_column(default=time.time)
+    due: Mapped[float] = mapped_column(default=time.time)
+    attempts: Mapped[int] = mapped_column(default=0)
+    __table_args__ = (Index("due_notices", "status", "due"),)
+
+
+async def stock(s, item_id):
+    return await s.scalar(
+        select(func.count())
+        .select_from(CardKey)
+        .where(CardKey.item_id == item_id, CardKey.status == "unused")
+    )
+
+
+class Database:
+    def __init__(self, config: Config):
+        self.config = config
+        self.root = config.data_dir / ("mock" if config.mock else "live")
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.engine = create_async_engine(
+            URL.create("sqlite+aiosqlite", database=str(self.root / "store.db")),
+            hide_parameters=True,
+            connect_args={"timeout": 15},
+        )
+        self.session = async_sessionmaker(self.engine, expire_on_commit=False)
+
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def setup(connection, _):
+            cur = connection.cursor()
+            cur.execute("PRAGMA busy_timeout=15000")
+            cur.execute("PRAGMA synchronous=FULL")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+
+    @asynccontextmanager
+    async def write(self):
+        async with self.session() as s:
+            try:
+                await s.execute(text("BEGIN IMMEDIATE"))
+                yield s
+                await s.commit()
+            except BaseException:
+                await s.rollback()
+                raise
+
+    def seal(self, value):
+        return self.cipher.encrypt(value.encode()).decode() if value else ""
+
+    def open(self, value):
+        return self.cipher.decrypt(value.encode()).decode() if value else ""
+
+    async def add_cards(self, s, item, values):
+        rows = [
+            dict(
+                item_id=item,
+                secret=self.seal(value),
+                fingerprint=hmac.new(
+                    self.key, value.encode(), hashlib.sha256
+                ).hexdigest(),
+            )
+            for value in values
+        ]
+        before = await stock(s, item)
+        await s.execute(
+            insert(CardKey).on_conflict_do_nothing(index_elements=["fingerprint"]), rows
+        )
+        remaining = await stock(s, item)
+        rule = await s.get(ProductRule, item)
+        if remaining >= rule.threshold:
+            rule.low = False
+        if remaining > before:
+            await s.execute(
+                update(OrderLog)
+                .where(OrderLog.item_id == item, OrderLog.status == "empty")
+                .values(status="queued")
+            )
+        return remaining - before
+
+    async def start(self):
+        self.lock_file = (self.root / "worker.lock").open("a")
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("同一数据目录只允许一个进程运行") from None
+        path = self.root / "data.key"
+        if self.config.data_key:
+            self.key = self.config.data_key.encode()
+        else:
+            if not path.exists():
+                if (self.root / "store.db").exists():
+                    raise RuntimeError("数据库已存在，缺少原 DATA_KEY 或 data.key")
+                with os.fdopen(
+                    os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                ) as f:
+                    f.write(Fernet.generate_key())
+            self.key = path.read_bytes().strip()
+        self.cipher = Fernet(self.key)
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.run_sync(Base.metadata.create_all)
+        async with self.write() as s:
+            account = await s.get(Account, 1)
+            if account:
+                if self.open(account.check_key) != "harvey":
+                    raise RuntimeError("密钥不匹配")
+                # A previous process may have sent successfully before crashing.
+                res = await s.execute(
+                    update(OrderLog)
+                    .where(OrderLog.status == "sending")
+                    .values(status="review")
+                )
+                if res.rowcount:
+                    s.add(
+                        Notice(
+                            message=f"上次中断，有 {res.rowcount} 笔发送结果待核对",
+                            status="local" if account.channel == "off" else "pending",
+                        )
+                    )
+                return
+            s.add(Account(id=1, check_key=self.seal("harvey")))
+            if self.config.mock:
+                s.add_all(
+                    [
+                        ProductRule(
+                            item_id="demo-card",
+                            title="演示激活码",
+                            mode="card",
+                            template=self.seal(
+                                "感谢购买，您的激活码为 {card}，请妥善保管。"
+                            ),
+                        ),
+                        ProductRule(
+                            item_id="demo-guide",
+                            title="入门教程",
+                            mode="fixed",
+                            template=self.seal(
+                                "感谢购买，教程地址 https://example.com/guide"
+                            ),
+                        ),
+                        AutoReplyRule(
+                            keyword="怎么发货",
+                            match="contains",
+                            answer=self.seal("付款后将通过订单消息自动发货。"),
+                        ),
+                        AutoReplyRule(
+                            keyword="在吗",
+                            match="exact",
+                            answer=self.seal("在的，请问想了解哪款商品？"),
+                        ),
+                    ]
+                )
+                await s.flush()
+                await self.add_cards(
+                    s, "demo-card", [f"DEMO-ONLY-{i:04d}" for i in range(1, 6)]
+                )
+
+    async def stop(self):
+        await self.engine.dispose()
+        if hasattr(self, "lock_file"):
+            self.lock_file.close()
