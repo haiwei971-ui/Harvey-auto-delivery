@@ -18,6 +18,8 @@ from .database import (
     ProductRule,
     stock,
 )
+from .goofish_client import GoofishClient, Hold
+from .goofish_transport import WebError
 from .notifier import notify
 from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
 
@@ -35,6 +37,7 @@ class DeliveryService:
     def __init__(self, db: Database, client: XianyuClient):
         self.db = db
         self.client = client
+        self.web = client if isinstance(client, GoofishClient) else None
         self.online = False
         self.reason = "正在检测"
         self.generation = 0
@@ -55,7 +58,7 @@ class DeliveryService:
         await self.probe(refresh=True)
         for fn, interval in [
             (self.probe, self.db.config.heartbeat_seconds),
-            (self.poll, 2),
+            (self.poll, 30 if self.web else 2),
             (self.step, 0.4),
             (self.push, 0.8),
         ]:
@@ -92,6 +95,9 @@ class DeliveryService:
         self.online = False
         self.reason = reason
         self.generation += 1
+        if self.web:
+            self.web.im_checked = None
+            await self.web.toggle(False)
         if changed:
             self.logger.warning("paused")
             async with self.db.write() as s:
@@ -107,28 +113,81 @@ class DeliveryService:
                 self.reason = "正在检测"
                 if isinstance(self.client, MockClient):
                     self.client.intercepted = bool(blocked)
-                if cookie is not None:
+                if self.web:
+                    self.web.last_scan = None
+                    self.web.im_checked = None
+                if cookie is not None and (not self.web or not cookie):
                     async with self.db.write() as s:
                         (await s.get(Account, 1)).cookie = self.db.seal(cookie)
             try:
                 async with self.db.session() as s:
                     account = await s.get(Account, 1)
                     current = self.db.open(account.cookie)
-                if not self.db.config.mock and not (
+                if self.web:
+                    if cookie is not None:
+                        current = cookie
+                    if not current:
+                        self.web.api.values = {}
+                        await self.pause("请配置闲鱼网页 Cookie")
+                        return
+                elif not self.db.config.mock and not (
                     self.db.config.gateway and self.db.config.gateway_token
                 ):
                     await self.pause("未配置授权网关")
                     return
-                await asyncio.wait_for(self.client.heartbeat(current), 12)
+                await asyncio.wait_for(
+                    self.client.heartbeat(current), 30 if self.web else 12
+                )
+            except WebError as exc:
+                await self.pause(str(exc))
             except Offline:
                 await self.pause("登录失效、未登录或平台拦截，请核对账号")
             except Exception:
                 await self.pause("心跳未确认，请检查网络并重新检测")
             else:
                 self.online = True
-                self.reason = "模拟在线" if self.db.config.mock else "网关在线"
+                if self.web:
+                    self.reason = (
+                        "直连 · 自动发货" if self.web.since else "直连 · 只读监听"
+                    )
+                else:
+                    self.reason = "模拟在线" if self.db.config.mock else "网关在线"
+
+    async def set_automatic(self, enabled: bool | None):
+        async with self.control:
+            if not self.web or (enabled is not False and not self.online):
+                return False
+            try:
+                if enabled is None:
+                    await asyncio.wait_for(self.web.check_im(), 20)
+                    return True
+                await asyncio.wait_for(self.web.toggle(enabled), 40)
+            except WebError as exc:
+                await self.pause(str(exc))
+                return False
+            except Exception:
+                await self.pause("私信注册或订单复核未通过，请检查登录状态")
+                return False
+            if self.online:
+                self.reason = "直连 · 自动发货" if enabled else "直连 · 只读监听"
+            return True
 
     async def poll(self):
+        if self.web:
+            async with self.control:
+                if not self.online:
+                    return
+                try:
+                    batch = await asyncio.wait_for(self.client.poll("", ""), 30)
+                    if batch.events:
+                        async with self.db.write() as s:
+                            for evt in batch.events:
+                                await self.ingest(s, evt)
+                except WebError as exc:
+                    await self.pause(str(exc))
+                except Exception:
+                    await self.pause("订单查询或入队异常，请核对平台记录")
+            return
         if not self.online:
             return
         version = self.generation
@@ -217,7 +276,7 @@ class DeliveryService:
         await s.flush()
         return state
 
-    async def claim(self):
+    async def claim(self, expected=None):
         async with self.db.write() as s:
             now = time.time()
             a = await s.get(Account, 1)
@@ -229,8 +288,19 @@ class DeliveryService:
                 .order_by(OrderLog.due, OrderLog.created_at)
                 .limit(1)
             )
-            if not job:
+            if not job or (expected and job.order_id != expected):
                 return
+            if self.web:
+                product = await s.get(ProductRule, job.item_id)
+                if (
+                    not product
+                    or not product.enabled
+                    or product.mode != job.mode
+                    or self.db.open(product.template) != self.db.open(job.body)
+                ):
+                    job.status = "held"
+                    await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
+                    return
             body = self.db.open(job.body)
             if job.mode == "card":
                 card = await s.scalar(
@@ -273,58 +343,110 @@ class DeliveryService:
             a.last_attempt = time.time()
             return job, self.db.open(a.cookie), body
 
+    async def candidate(self):
+        # Read outside the write lock, then claim the exact same job in a transaction.
+        async with self.db.session() as s:
+            account = await s.get(Account, 1)
+            if time.time() < account.last_attempt + account.interval:
+                return
+            job = await s.scalar(
+                select(OrderLog)
+                .where(OrderLog.status == "queued", OrderLog.due <= time.time())
+                .order_by(OrderLog.due, OrderLog.created_at)
+                .limit(1)
+            )
+        if not job:
+            return
+        try:
+            await asyncio.wait_for(
+                self.web.verify(job.order_id, job.item_id, job.buyer_id), 30
+            )
+        except Hold:
+            async with self.db.write() as s:
+                row = await s.get(OrderLog, job.order_id)
+                if row.status == "queued":
+                    row.status = "held"
+                    await note(s, f"商品 {job.item_id} 订单复核不通过，未分配卡密")
+            return
+        except WebError as exc:
+            await self.pause(str(exc))
+            return
+        except Exception:
+            await self.pause("发货前读取订单失败，已停止取码")
+            return
+        return job.order_id
+
     async def step(self):
-        async with self.dispatch:
-            async with self.control:
-                if not self.online:
+        async with self.dispatch, self.control:
+            if not self.online:
+                return
+            expected = None
+            if self.web:
+                if not self.web.since:
                     return
-                version = self.generation
-                claimed = await self.claim()
-                if not claimed:
+                expected = await self.candidate()
+                if not expected:
                     return
-            job, cookie, body = claimed
+            claimed = await self.claim(expected)
+            if claimed:
+                return await self.finish(claimed, self.generation)
+
+    async def finish(self, claimed, version):
+        job, cookie, body = claimed
+        state = "review"
+        try:
+            await asyncio.wait_for(
+                self.client.send(cookie, job.order_id, job.item_id, job.buyer_id, body),
+                60 if self.web else 15,
+            )
+            state = "sent"
+        except NotSent:
+            if job.attempts < 4:
+                state = "queued"
+        except Hold:
             state = "review"
-            try:
-                await asyncio.wait_for(
-                    self.client.send(
-                        cookie, job.order_id, job.item_id, job.buyer_id, body
-                    ),
-                    15,
+        except Offline as exc:
+            if version == self.generation:
+                await self.pause(
+                    str(exc)
+                    if isinstance(exc, WebError)
+                    else "发送时登录失效或平台拦截"
                 )
-                state = "sent"
-            except NotSent:
-                if job.attempts < 4:
-                    state = "queued"
-            except Offline:
-                async with self.control:
-                    if version == self.generation:
-                        await self.pause("发送时登录失效或平台拦截")
-            except Exception as exc:
-                self.logger.warning("unconfirmed=%s", type(exc).__name__)
-            # Never call send again because a local ACK write failed.
-            for attempt in range(4):
-                try:
-                    async with self.db.write() as s:
-                        current = await s.get(OrderLog, job.order_id)
-                        if current.status != "sending":
-                            return
-                        current.status = state
-                        if state == "sent":
-                            current.finished_at = time.time()
-                        elif state == "queued":
-                            current.due = time.time() + 2**job.attempts
-                        else:
-                            await note(
-                                s, f"发送待核对 · 商品 {job.item_id}，已停止自动重发"
-                            )
-                    self.logger.info(
-                        "mode=%s status=%s attempt=%d", job.mode, state, job.attempts
-                    )
-                    return True
-                except Exception:
-                    if attempt == 3:
-                        raise
-                    await asyncio.sleep(0.1 * 2**attempt)
+        except Exception as exc:
+            self.logger.warning("unconfirmed=%s", type(exc).__name__)
+            if self.web:
+                await self.pause("私信或发货网络未确认，请核对平台记录")
+        # Never call send again because a local ACK write failed.
+        for attempt in range(4):
+            try:
+                async with self.db.write() as s:
+                    current = await s.get(OrderLog, job.order_id)
+                    if current.status not in {"sending", "im_ack"}:
+                        return
+                    if current.status == "im_ack" and state != "sent":
+                        state = "im_only"
+                    current.status = state
+                    if state == "sent":
+                        current.finished_at = time.time()
+                    elif state == "im_only":
+                        await note(
+                            s,
+                            f"商品 {job.item_id} 私信已受理，平台发货待核对，禁止重发",
+                        )
+                    elif state == "queued":
+                        current.due = time.time() + 2**job.attempts
+                    else:
+                        await note(
+                            s, f"发送待核对 · 商品 {job.item_id}，已停止自动重发"
+                        )
+                self.logger.info(
+                    "mode=%s status=%s attempt=%d", job.mode, state, job.attempts
+                )
+                return True
+            except Exception:
+                if attempt == 3:
+                    raise
+                await asyncio.sleep(0.1 * 2**attempt)
 
     async def push(self):
         async with self.db.session() as s:

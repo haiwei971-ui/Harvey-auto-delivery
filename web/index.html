@@ -164,7 +164,7 @@
           <div class="split">
             <div class="panel">
               <h2>商品列表</h2>
-              <p>停用后，新订单进入待绑定。已收订单沿用收单时的模板。</p>
+              <p>停用后，新订单进入待绑定。网页直连在取码前复核商品规则，规则变更的订单转人工处理。</p>
               <div id="productList"></div>
             </div>
             <form id="product" class="panel">
@@ -369,6 +369,29 @@
             <form class="panel" id="account">
               <h2>登录状态</h2>
               <p id="cookieHint"></p>
+              <div id="webInfo" hidden>
+                <div class="bar">
+                  <h2>闲鱼网页直连</h2>
+                  <span id="webStatus" class="tag"></span>
+                </div>
+                <p id="webScan"></p>
+                <div id="webOrders"></div>
+                <p id="imHint"></p>
+                <button id="imTest" type="button">仅检测私信连接</button>
+                <p>
+                  每 30
+                  秒检查近期已售订单。仅适用于已启用的单件虚拟商品。卡密通过私信发送，私信受理后才提交无需寄件。
+                </p>
+                <div class="actions">
+                  <button id="arm" type="button" class="primary">
+                    开启自动发货
+                  </button>
+                  <button id="disarm" type="button">停止自动发货</button>
+                </div>
+                <p>
+                  开启前的订单、退款、数量异常及无法确认的订单请手动核查。停止后，待发队列将转为人工处理。
+                </p>
+              </div>
               <label
                 >更新 Cookie<input
                   type="password"

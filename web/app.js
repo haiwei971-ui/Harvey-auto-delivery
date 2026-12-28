@@ -32,7 +32,10 @@ const statuses = {
   sending: "发送中",
   empty: "缺货",
   review: "待核对",
-  confirmed: "人工确认",
+  held: "未发送 · 人工处理",
+  im_ack: "私信已受理 · 核实发货中",
+  im_only: "勿重发 · 核对平台发货",
+  confirmed: "人工已归档",
   unmapped: "无规则",
   ignored: "未命中",
   sent: "已发送",
@@ -121,7 +124,9 @@ function status(key) {
     statuses[key] || key,
     ["sent", "confirmed", "unused"].includes(key)
       ? "good"
-      : ["review", "empty", "failed", "unmapped"].includes(key)
+      : ["review", "empty", "failed", "unmapped", "im_only", "held"].includes(
+            key,
+          )
         ? "warn"
         : "",
   );
@@ -164,7 +169,14 @@ function options(select, products) {
 }
 function dashboard() {
   const d = state;
-  text("mode", d.mock ? "MOCK · 模拟" : "LIVE · 授权网关");
+  text(
+    "mode",
+    d.mock
+      ? "MOCK · 模拟"
+      : d.web
+        ? "LIVE · 网页直连（实验）"
+        : "LIVE · 授权网关",
+  );
   for (const id of ["simulate", "tryReply", "offline"]) show(id, d.mock);
   text("online", d.online ? "在线" : "已暂停");
   text("reason", d.reason);
@@ -176,12 +188,23 @@ function dashboard() {
     "shortage",
     pools.filter((p) => p.stock < p.threshold).length + " 个商品低于阈值",
   );
-  show("banner", !d.online || d.mock);
+  if (d.web) renderWeb();
+  show("banner", !d.online || d.mock || d.web);
   text(
     "banner",
     !d.online
       ? d.reason + "。请在系统设置中重新检测。"
-      : "模拟环境 · 不连接闲鱼。点击“模拟新订单”即可体验一单一码，请勿录入真实凭据。",
+      : d.web
+        ? (d.web.enabled
+            ? "自动发货已开启，"
+            : "只读监听中，不发送消息、不扣库存。可在系统设置开启自动发货。") +
+          "最近检查 " +
+          fmt(d.web.last_scan) +
+          " · 待发货 " +
+          d.web.waiting +
+          " 笔" +
+          (d.web.more ? " · 仅覆盖近期订单，较早的订单请另行核对。" : "")
+        : "模拟环境 · 不连接闲鱼。点击“模拟新订单”即可体验一单一码，请勿录入真实凭据。",
   );
   $("stockList").replaceChildren(
     ...pools.map((p) =>
@@ -213,9 +236,9 @@ async function jobs() {
     "orders",
     list.map((j) => {
       let action = "—";
-      if (["review", "unmapped"].includes(j.status)) {
+      if (["review", "unmapped", "im_only", "held"].includes(j.status)) {
         const bindRule = j.status === "unmapped";
-        action = button(bindRule ? "绑定并发货" : "确认送达", async () => {
+        action = button(bindRule ? "绑定并发货" : "核对后归档", async () => {
           if (
             !confirm(
               (bindRule
@@ -537,7 +560,76 @@ function channel() {
     }[c],
   );
 }
+bind("imTest", async () => {
+  try {
+    await api("account/test-im", "POST");
+    toast("私信连接成功，未发送消息");
+  } finally {
+    await refresh(true);
+  }
+});
+function renderWeb() {
+  const w = state.web;
+  if (!w) return;
+  text(
+    "webStatus",
+    !state.online ? "未连接" : w.enabled ? "自动发货中" : "只读监听",
+  );
+  text(
+    "webScan",
+    !state.online
+      ? "请先完成登录态和已售订单查询。"
+      : "卖家 " +
+          w.seller +
+          " · 最近检查 " +
+          fmt(w.last_scan) +
+          " · 已查 " +
+          w.scanned +
+          " 笔，待发货 " +
+          w.waiting +
+          " 笔。" +
+          (w.enabled ? "自动处理起点 " + fmt(w.since) + "。" : ""),
+  );
+  show("imTest", state.online);
+  text(
+    "imHint",
+    w.im_checked
+      ? "私信上次连接成功 " +
+          fmt(w.im_checked) +
+          "。连接测试不会向买家发送消息。"
+      : "仅检测私信注册，不创建会话，不向买家发消息。",
+  );
+  show("arm", state.online && !w.enabled);
+  show("disarm", w.enabled);
+  const st = { 1: "尚未付款", 2: "待发货", 3: "已发货", 4: "交易完成" };
+  $("webOrders").replaceChildren(
+    ...(state.online ? w.recent : []).map((r) =>
+      row(
+        "订单尾号 " + r.tail + " · 商品 " + r.item_id,
+        fmt(r.created),
+        tag(st[r.state] || "其他状态"),
+      ),
+    ),
+  );
+}
+for (const [id, enabled] of [
+  ["arm", true],
+  ["disarm", false],
+])
+  bind(id, async () => {
+    const message = enabled
+      ? "确认这些商品适用无需寄件？检查私信权限后，将自动向新订单买家发送实际交付内容，并提交无需寄件。"
+      : "停止自动发货？待发、缺货及未绑定订单将转为人工处理。";
+    if (!confirm(message)) return;
+    try {
+      await api("account/automatic/" + enabled, "POST");
+      toast(enabled ? "自动发货已开启" : "已停止自动发货");
+    } finally {
+      await refresh(true);
+    }
+  });
 function settings() {
+  show("webInfo", !!state.web);
   $("prefs").reset();
   fill("prefs", state.settings);
   channel();
@@ -545,7 +637,10 @@ function settings() {
     "cookieHint",
     state.mock
       ? "模拟模式无需真实 Cookie。使用模拟掉线测试暂停和告警。"
-      : "仅在可信自有网关中使用。" +
+      : state.web
+        ? "仅填写你本人有权使用的闲鱼网页会话。保存后先核对脱敏账号和最近订单。" +
+          (state.settings.cookie ? "已加密保存。" : "尚未配置。")
+        : "仅在可信自有网关中使用。" +
           (state.settings.cookie ? "已配置 Cookie。" : "尚未配置 Cookie。"),
   );
 }
@@ -568,8 +663,8 @@ bind("test", async () => {
   toast("通知渠道已确认");
 });
 async function account(cookie) {
-  const res = await api("account", "POST", { cookie });
   $("account").reset();
+  const res = await api("account", "POST", { cookie });
   await refresh();
   settings();
   toast(res.reason, !res.online);
@@ -587,7 +682,7 @@ setInterval(async () => {
   if (
     !state ||
     document.hidden ||
-    view !== "home" ||
+    (view !== "home" && !(view === "settings" && state.web)) ||
     document.querySelector("dialog[open]")
   )
     return;

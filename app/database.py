@@ -45,6 +45,15 @@ class Account(Base):
     last_attempt: Mapped[float] = mapped_column(default=0)
 
 
+class WebBinding(Base):
+    __tablename__ = "web_binding"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    seller: Mapped[str]
+    device: Mapped[str]
+    since: Mapped[float] = mapped_column(default=0)
+    baseline: Mapped[str] = mapped_column(default="[]")
+
+
 class ProductRule(Base):
     __tablename__ = "products"
     item_id: Mapped[str] = mapped_column(primary_key=True)
@@ -124,7 +133,9 @@ async def stock(s, item_id):
 class Database:
     def __init__(self, config: Config):
         self.config = config
-        self.root = config.data_dir / ("mock" if config.mock else "live")
+        self.root = config.data_dir / (
+            "mock" if config.mock else "web" if config.direct else "live"
+        )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.engine = create_async_engine(
             URL.create("sqlite+aiosqlite", database=str(self.root / "store.db")),
@@ -218,6 +229,18 @@ class Database:
                     .where(OrderLog.status == "sending")
                     .values(status="review")
                 )
+                accepted = await s.execute(
+                    update(OrderLog)
+                    .where(OrderLog.status == "im_ack")
+                    .values(status="im_only")
+                )
+                if accepted.rowcount:
+                    s.add(
+                        Notice(
+                            message=f"有 {accepted.rowcount} 笔私信已受理，平台发货待核实，禁止重发",
+                            status="local" if account.channel == "off" else "pending",
+                        )
+                    )
                 if res.rowcount:
                     s.add(
                         Notice(

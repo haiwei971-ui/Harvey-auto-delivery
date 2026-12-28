@@ -18,6 +18,10 @@ class Config:
     gateway_token: str = field(default="", repr=False)
     data_key: str = field(default="", repr=False)
 
+    @property
+    def direct(self):
+        return not self.mock and not (self.gateway or self.gateway_token)
+
     @classmethod
     def load(cls):
         load_dotenv(interpolate=False)

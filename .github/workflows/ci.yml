@@ -63,3 +63,8 @@ jobs:
           docker compose up -d --force-recreate --wait --wait-timeout 120
           api mock/event -d "$event" | jq -e '.result == "duplicate"'
           api dashboard | jq -e '.stock == 4 and .jobs[0].attempts == 1'
+          sed -i 's/^MOCK_MODE=true/MOCK_MODE=false/' .env
+          docker compose up -d --force-recreate --wait --wait-timeout 120
+          api dashboard | jq -e '(.mock == false) and (.online == false) and (.web.enabled == false) and .stock == 0 and .today == 0'
+          api account -d '{"cookie":"invalid-test-input"}' | jq -e '.online == false'
+          api dashboard | jq -e '(.settings.cookie == false) and (.web.last_scan == null)'

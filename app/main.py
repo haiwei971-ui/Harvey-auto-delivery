@@ -28,6 +28,7 @@ from .database import (
     stock,
 )
 from .delivery_service import DeliveryService
+from .goofish_client import GoofishClient
 from .notifier import Channel, notify, target
 from .xianyu_client import Event, GatewayClient, Identifier, MockClient
 
@@ -89,7 +90,13 @@ def create_app(config=None, client=None, workers=True):
         service = None
         try:
             await db.start()
-            adapter = client or (MockClient() if cfg.mock else GatewayClient(cfg))
+            adapter = client or (
+                MockClient()
+                if cfg.mock
+                else GoofishClient(db)
+                if cfg.direct
+                else GatewayClient(cfg)
+            )
             service = DeliveryService(db, adapter)
             app.state.service = service
             if workers:
@@ -197,6 +204,7 @@ def create_app(config=None, client=None, workers=True):
             )
             return {
                 "mock": svc.db.config.mock,
+                "web": svc.web.summary if svc.web else None,
                 "online": svc.online,
                 "reason": svc.reason,
                 "today": today,
@@ -263,7 +271,7 @@ def create_app(config=None, client=None, workers=True):
             job = await s.get(OrderLog, data.order_id)
             if not job:
                 raise HTTPException(404, "未找到订单")
-            if job.status == "review" and data.action == "confirm":
+            if job.status in {"review", "im_only", "held"} and data.action == "confirm":
                 job.status = "confirmed"
                 job.finished_at = time.time()
             elif job.status == "unmapped" and data.action == "bind":
@@ -285,6 +293,12 @@ def create_app(config=None, client=None, workers=True):
 
     @api.put("/products")
     async def save_product(data: Product, svc=service_dep):
+        if svc.web and (
+            not data.item_id.isdigit()
+            or data.item_id.startswith("0")
+            or len(data.item_id) > 40
+        ):
+            raise HTTPException(422, "网页直连请填写数字商品 ID")
         if data.template.count("{card}") != int(data.mode == "card"):
             raise HTTPException(422, "卡密模板必须恰含一个 {card}，固定话术不能包含它")
         async with svc.db.write() as s:
@@ -458,6 +472,30 @@ def create_app(config=None, client=None, workers=True):
             raise HTTPException(422, "Cookie 应为单行")
         await svc.probe(refresh=True, cookie=data.cookie)
         return {"online": svc.online, "reason": svc.reason}
+
+    @api.post("/account/test-im")
+    async def test_im(svc=service_dep):
+        if not svc.web:
+            raise HTTPException(404)
+        if not await svc.set_automatic(None):
+            raise HTTPException(409, svc.reason)
+        return {"ok": True, "checked": svc.web.im_checked}
+
+    @api.post("/account/automatic/{enabled}")
+    async def automatic(enabled: bool, svc=service_dep):
+        if not svc.web:
+            raise HTTPException(404)
+        if enabled:
+            async with svc.db.session() as s:
+                if not await s.scalar(
+                    select(ProductRule.item_id)
+                    .where(ProductRule.enabled.is_(True))
+                    .limit(1)
+                ):
+                    raise HTTPException(409, "请先添加并启用虚拟商品规则")
+        if not await svc.set_automatic(enabled):
+            raise HTTPException(409, svc.reason)
+        return {"enabled": bool(svc.web.since)}
 
     @api.post("/mock/event")
     async def simulate(data: Event, svc=service_dep):
