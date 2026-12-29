@@ -36,9 +36,18 @@ def needs_tail_check(res):
     )
 
 
+def verify_flags(res, more):
+    # A secondary pagination hint may veto, but never authorize, an order scan.
+    expected = {"1", "true", "yes"} if more else NO_MORE
+    for key in ("hasMore", "hasNext", "hasNextPage"):
+        if key in res and str(res[key]).lower().strip() not in expected:
+            raise WebError("已售订单分页标志冲突，请核对网页端")
+
+
 def confirmed_empty_tail(res):
     if not isinstance(res, dict):
         return False
+    verify_flags(res, False)
     count = str(res.get("totalCount", "")).strip()
     return (
         str(res.get("nextPage", "")).strip().lower() in NO_MORE
@@ -74,6 +83,7 @@ def read_page(res, page, *, second_page=None):
         or (items and total == "0")
     ):
         raise WebError("已售订单分页结构异常，请核对网页端")
+    verify_flags(res, more)
     if total:
         if more and len(items) != 10:
             raise WebError("已售订单非末页不足十笔，同步已中止")
@@ -132,38 +142,43 @@ def same_record(row, seller, key, item, buyer):
 
 def refund_clear(row):
     keys = ("fastRefund", "inRefund", "refundStatus", "isRefund")
+    flags = {k.lower() for k in keys}
+    details = {
+        "refundid",
+        "refundamount",
+        "refundfee",
+        "refundinfo",
+        "refundstatusmsg",
+        "aftersaleid",
+        "aftersalestatus",
+        "aftersaleinfo",
+    }
     for part in evidence_parts(row):
         if not isinstance(part, dict):
             return False
-        if any(
-            tag in str(part.get("orderStatusMsg") or "")
-            for tag in ("退款", "退货", "售后", "关闭", "取消", "维权", "纠纷", "仲裁")
-        ):
-            return False
-        # A primary "false" flag cannot overrule more specific or ambiguous evidence.
-        for name in keys:
-            if name in part and str(part[name]).strip().lower() not in (
-                "0",
-                "false",
-                "no",
+        for name, value in part.items():
+            key = name.replace("_", "").lower()
+            word = str(value).strip().lower()
+            if key == "orderstatusmsg" and any(
+                tag in word
+                for tag in (
+                    "退款",
+                    "退货",
+                    "售后",
+                    "关闭",
+                    "取消",
+                    "维权",
+                    "纠纷",
+                    "仲裁",
+                )
             ):
                 return False
-        for name in (
-            "refundId",
-            "refundAmount",
-            "refundFee",
-            "refundInfo",
-            "refundStatusMsg",
-            "afterSaleId",
-            "afterSaleStatus",
-            "afterSaleInfo",
-        ):
-            v = part.get(name)
-            if v not in (None, "", {}, []) and str(v).strip().lower() not in (
-                "0",
-                "0.00",
-                "false",
-                "no",
+            if key in flags and word not in ("0", "false", "no"):
+                return False
+            if (
+                key in details
+                and value not in (None, "", {}, [])
+                and word not in ("0", "0.00", "false", "no")
             ):
                 return False
     return any(key in row for key in keys)

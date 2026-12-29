@@ -276,6 +276,87 @@ document.addEventListener("click", (e) => {
     setMore(false);
 });
 
+// Guidance is derived from the latest dashboard. No automatic writes or
+// persistent client-side flags. Every live action navigates to a review page.
+function nextStep(d) {
+  if (!d.web && !d.mock) return null;
+  if (!d.online)
+    return [
+      "连接检查",
+      "核对账号状态",
+      "查看系统设置",
+      "settings",
+      "请检查页面上方的原因。恢复连接前先核对在途订单，避免重复交付。",
+    ];
+  const active = d.products.filter((p) => p.enabled);
+  if (d.mock) {
+    const demo = active.find(
+      (p) => ref(p) === "demo-card" && p.mode === "card",
+    );
+    if (!demo || !demo.stock || d.today) return null;
+    return [
+      "模拟体验",
+      "试发第一笔订单",
+      "填写模拟订单",
+      "demo",
+      "选中 demo-card，记下订单号并提交 1 件。显示「已发送」后，演示库存应从 " +
+        demo.stock +
+        " 张变为 " +
+        (demo.stock - 1) +
+        " 张。再提交相同订单号，确认库存不再减少。",
+    ];
+  }
+  if (d.web.enabled) return null;
+  if (!active.length)
+    return [
+      "接入 1 / 4",
+      "设置商品规则",
+      "配置规则",
+      "products",
+      "从一个商品开始，核对规格、单价和平台金额单位。启用商品后，仍保持只读监听。",
+    ];
+  if (active.some((p) => p.mode === "card" && !p.stock))
+    return [
+      "接入 2 / 4",
+      "给缺货的规格补货",
+      "管理库存",
+      "cards",
+      "按商品和规格选择卡密池。每行一条，先预览重复项，再确认入库。",
+    ];
+  if (!d.web.im_checked)
+    return [
+      "接入 3 / 4",
+      "确认私信连接",
+      "前往系统设置",
+      "settings",
+      "点击「仅检测私信连接」。测试不会给买家发消息，也不会消耗卡密。",
+    ];
+  return [
+    "接入 4 / 4",
+    "核对实单，再决定是否开启",
+    "前往逐单验收",
+    "operations",
+    "在「逐单验收协议字段」比对商品、规格、件数与实付总额。核对通过后，可在系统设置中单独开启自动发货。",
+  ];
+}
+function renderGuide(d) {
+  const step = nextStep(d);
+  show("setupGuide", !!step);
+  if (!step) return;
+  text("guideStep", step[0]);
+  text("guideTitle", step[1]);
+  text("guideAction", step[2]);
+  text("guideHint", step[4]);
+}
+bind("guideAction", () => {
+  const step = nextStep(state);
+  if (!step) return;
+  if (step[3] !== "demo") return navigate(step[3]);
+  simulate("paid");
+  field("event", "item_id").value = "demo-card";
+  suggestTotal();
+});
+
 function dashboard() {
   const d = state;
   text(
@@ -372,6 +453,7 @@ function dashboard() {
   $("attention").classList.toggle("hot", d.attention > 0);
   $("activity").replaceChildren(...d.activity.map(historyRow));
   if (!d.activity.length) text("activity", "暂无操作记录");
+  renderGuide(d);
   if (d.web) renderWeb();
   show("banner", !d.online || (d.mock && view === "home") || d.web);
   text(

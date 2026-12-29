@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width,initial-scale=1,viewport-fit=cover"
     />
-    <title>Harvey · 自动发货</title>
+    <title>Harvey · 自动发货 v0.1.0</title>
     <link rel="stylesheet" href="/web/styles.css" />
     <script src="/web/app.js" defer></script>
   </head>
@@ -72,7 +72,10 @@
         </div>
         <h1 class="mt-8">登录发货后台</h1>
         <p>
-          输入部署时设置的 ADMIN_TOKEN。会话有效期 30 分钟，刷新后需重新登录。
+          输入管理员令牌 ADMIN_TOKEN。会话有效期 30 分钟，刷新后需重新登录。
+        </p>
+        <p>
+          使用快速安装的用户可在部署目录的私密终端运行 <code>python3 quickstart.py token</code> 查看令牌。
         </p>
         <label
           >管理员令牌<input
@@ -138,7 +141,7 @@
       <main>
         <header class="bar">
           <div>
-            <div class="eyebrow">HARVEY &nbsp; / &nbsp; 自动发货</div>
+            <div class="eyebrow">HARVEY &nbsp; / &nbsp; 自动发货 &nbsp; v0.1.0</div>
             <h1 id="heading">工作台</h1>
           </div>
           <div class="actions">
@@ -178,6 +181,16 @@
               ><span>待处理</span><strong id="pending">0</strong
               ><small>含待发、缺货、待核对</small>
             </article>
+          </div>
+          <div class="panel mb-5" id="setupGuide" aria-labelledby="guideTitle" hidden>
+            <div class="bar">
+              <div>
+                <small id="guideStep" class="eyebrow"></small>
+                <h2 id="guideTitle"></h2>
+              </div>
+              <button type="button" id="guideAction" class="primary"></button>
+            </div>
+            <p id="guideHint"></p>
           </div>
           <div id="careBanner" class="bar mb-5" hidden>
             <span id="careNumber"></span
@@ -421,6 +434,10 @@
                 <h2 id="editorHeading">新建商品</h2>
                 <button type="reset">新商品</button>
               </div>
+              <p>
+                闲鱼商品链接中取 id 的数字值，跳过 categoryId。单一价格且无规格时，SKU ID 留空。
+                多规格需逐一核对真实 SKU ID，分开建规则和备货。
+              </p>
               <label
                 >商品 ID<input
                   name="item_id"
@@ -682,7 +699,7 @@
                 <button id="imTest" type="button">仅检测私信连接</button>
                 <p>
                   每 30
-                  秒检查近期已售订单。仅适用于已启用的单件虚拟商品。卡密通过私信发送，私信受理后才提交无需寄件。
+                  秒检查近期已售订单。同一规格卡密支持 1–10 件，固定内容限 1 件。卡密通过私信发送，私信受理后才提交无需寄件。
                 </p>
                 <div class="actions">
                   <button id="arm" type="button" class="primary">
