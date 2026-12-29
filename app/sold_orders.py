@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from .goofish_transport import NUMERIC, WebError
-from .terms import MAX_QTY, line_error, sku
+from .terms import MAX_QTY, evidence_parts, line_error, sku
 
 KNOWN_STATES = frozenset("12345678")
 REVIEW_STATUS = "状态码待核对，不自动处理"
@@ -75,6 +75,8 @@ def read_page(res, page, *, second_page=None):
     ):
         raise WebError("已售订单分页结构异常，请核对网页端")
     if total:
+        if more and len(items) != 10:
+            raise WebError("已售订单非末页不足十笔，同步已中止")
         received = (page - 1) * 10 + len(items)
         if (
             int(total) < received
@@ -130,17 +132,41 @@ def same_record(row, seller, key, item, buyer):
 
 def refund_clear(row):
     keys = ("fastRefund", "inRefund", "refundStatus", "isRefund")
-    present = [key for key in keys if key in row]
-    return (
-        bool(present)
-        and all(
-            str(row[key]).strip().lower() in ("0", "false", "no") for key in present
-        )
-        and not any(
-            tag in str(row.get("orderStatusMsg") or "")
+    for part in evidence_parts(row):
+        if not isinstance(part, dict):
+            return False
+        if any(
+            tag in str(part.get("orderStatusMsg") or "")
             for tag in ("退款", "退货", "售后", "关闭", "取消", "维权", "纠纷", "仲裁")
-        )
-    )
+        ):
+            return False
+        # A primary "false" flag cannot overrule more specific or ambiguous evidence.
+        for name in keys:
+            if name in part and str(part[name]).strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            ):
+                return False
+        for name in (
+            "refundId",
+            "refundAmount",
+            "refundFee",
+            "refundInfo",
+            "refundStatusMsg",
+            "afterSaleId",
+            "afterSaleStatus",
+            "afterSaleInfo",
+        ):
+            v = part.get(name)
+            if v not in (None, "", {}, []) and str(v).strip().lower() not in (
+                "0",
+                "0.00",
+                "false",
+                "no",
+            ):
+                return False
+    return any(key in row for key in keys)
 
 
 def payment_label(label):

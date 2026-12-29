@@ -153,6 +153,49 @@ class OrderLog(Base):
     __table_args__ = (Index("due_jobs", "status", "due"),)
 
 
+class ProductCost(Base):
+    __tablename__ = "product_costs"
+    item_id: Mapped[str] = mapped_column(primary_key=True)
+    sku_id: Mapped[str] = mapped_column(primary_key=True)
+    cents: Mapped[int]
+
+
+class SaleFact(Base):
+    """Immutable unit cost at intake and first successful delivery time."""
+
+    __tablename__ = "sale_facts"
+    order_id: Mapped[str] = mapped_column(primary_key=True)
+    unit_cost: Mapped[int | None]
+    sent_at: Mapped[float | None] = mapped_column(index=True)
+
+
+class ServiceCase(Base):
+    __tablename__ = "service_cases"
+    order_id: Mapped[str] = mapped_column(primary_key=True)
+    signal: Mapped[str]
+    continuous: Mapped[bool] = mapped_column(default=True)
+    state: Mapped[str]
+    version: Mapped[int]
+    refund_cents: Mapped[int]
+    updated_at: Mapped[float]
+    __table_args__ = (
+        Index("case_state", "state", "updated_at"),
+        CheckConstraint("refund_cents>=0 AND version>0"),
+    )
+
+
+class CaseEntry(Base):
+    __tablename__ = "case_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[str]
+    version: Mapped[int]
+    at: Mapped[float]
+    action: Mapped[str]
+    refund_cents: Mapped[int]
+    memo: Mapped[str]
+    __table_args__ = (UniqueConstraint("order_id", "version"),)
+
+
 class AutoReplyRule(Base):
     __tablename__ = "replies"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -194,6 +237,27 @@ async def install_history(conn):
             VALUES ((julianday('now')-2440587.5)*86400,'job.'||NEW.status,NEW.order_id,NEW.item_id);
           END
         """)
+
+
+async def install_sales(conn, first):
+    # A later manual archive must neither erase a sale nor shift it to another day.
+    await conn.exec_driver_sql("""
+        CREATE TRIGGER IF NOT EXISTS record_sale AFTER UPDATE OF status ON jobs
+        WHEN NEW.status='sent' AND OLD.status<>'sent' AND NEW.mode IN ('card','fixed')
+        BEGIN
+            INSERT INTO sale_facts(order_id,sent_at)
+            VALUES(NEW.order_id,coalesce(NEW.finished_at,(julianday('now')-2440587.5)*86400))
+            ON CONFLICT(order_id) DO UPDATE SET sent_at=excluded.sent_at WHERE sale_facts.sent_at IS NULL;
+        END
+    """)
+    if first:
+        await conn.exec_driver_sql("""
+            INSERT OR IGNORE INTO sale_facts(order_id,sent_at)
+            SELECT order_id,finished_at FROM jobs WHERE status='sent' AND mode IN ('card','fixed') AND finished_at IS NOT NULL
+        """)
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS consumption ON cards(used_at) WHERE used_at IS NOT NULL"
+    )
 
 
 class Notice(Base):
@@ -367,7 +431,11 @@ class Database:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             await migrate(conn, self)
+            first = not (
+                await conn.exec_driver_sql("PRAGMA table_info(sale_facts)")
+            ).first()
             await conn.run_sync(Base.metadata.create_all)
+            await install_sales(conn, first)
             await install_history(conn)
         async with self.write() as s:
             if not await s.get(SyncState, 1):

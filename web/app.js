@@ -115,7 +115,14 @@ function bind(el, fn, type = "click") {
       delete el.dataset.busy;
       if (
         button &&
-        !["previous", "next", "prevJob", "nextJob"].includes(button.id)
+        ![
+          "previous",
+          "next",
+          "prevJob",
+          "nextJob",
+          "casePrev",
+          "caseNext",
+        ].includes(button.id)
       )
         button.disabled = button.id === "batchCheck" && !state?.online;
     }
@@ -201,6 +208,74 @@ function options(select, products) {
   );
   if (products.some((p) => ref(p) === selected)) select.value = selected;
 }
+function outsideList(d) {
+  const scan = d.web?.untracked_snapshot,
+    entries = scan?.orders || [];
+  show("pendingOutside", entries.length > 0);
+  if (!entries.length) {
+    $("outsideRows").replaceChildren();
+    $("pendingOutside").open = false;
+    return;
+  }
+  text("outsideTitle", "平台待发但本地未收单 · " + entries.length + " 笔");
+  text(
+    "outsideHint",
+    fmt(scan.at) +
+      " 最近同步" +
+      (scan.more ? "，仅覆盖近期订单" : "") +
+      "。请核实付款、退款和买家会话，切勿直接补发。",
+  );
+  if (
+    $("outsideRows").dataset.stamp === String(scan.at) &&
+    $("outsideRows").childElementCount
+  )
+    return;
+  $("outsideRows").dataset.stamp = String(scan.at);
+  $("outsideRows").replaceChildren(
+    ...entries.map((o) =>
+      row(
+        "尾号 " + o.tail + " · " + itemLabel(o),
+        o.reason,
+        tag("核查", "warn"),
+      ),
+    ),
+  );
+}
+function setMore(open) {
+  $("mainNav").classList.toggle("expanded", open);
+  $("navMore").setAttribute("aria-expanded", String(open));
+  const dest = document.querySelector('nav button[data-view="' + view + '"]');
+  const secondary = ["cards", "operations", "replies", "settings"].includes(
+    view,
+  );
+  $("navMore").classList.toggle("active", secondary && !open);
+  text(
+    "moreLabel",
+    open
+      ? "收起"
+      : secondary
+        ? (dest.dataset.view === "replies" ? "回复" : dest.dataset.short) +
+          " ···"
+        : "更多",
+  );
+}
+$("navMore").addEventListener("click", () =>
+  setMore(!$("mainNav").classList.contains("expanded")),
+);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("mainNav").classList.contains("expanded")) {
+    setMore(false);
+    $("navMore").focus();
+  }
+});
+document.addEventListener("click", (e) => {
+  if (
+    $("mainNav").classList.contains("expanded") &&
+    !$("mainNav").contains(e.target)
+  )
+    setMore(false);
+});
+
 function dashboard() {
   const d = state;
   text(
@@ -238,6 +313,7 @@ function dashboard() {
                 probe: "心跳",
                 reconnect: "重连",
                 backup_tick: "备份",
+                metrics: "资源监测",
                 push: "通知",
               })[x.name] || x.name,
           )
@@ -261,13 +337,32 @@ function dashboard() {
     );
   }
   text("reason", d.reason);
+  outsideList(d);
+  show(
+    "resourceAlert",
+    d.resource_warnings?.length > 0 && view !== "operations",
+  );
+  text("resourceText", (d.resource_warnings || []).join(" · "));
+  const replyTab = document.querySelector('nav button[data-view="replies"]');
+  const replyLabel = d.web ? "回复不可用" : "自动回复";
+  if ($("replyNavLabel").textContent !== replyLabel)
+    text("replyNavLabel", replyLabel);
+  replyTab.dataset.short = d.web ? "回复不可用" : "回复";
+  replyTab.setAttribute(
+    "aria-label",
+    d.web ? "自动回复，网页直连暂不支持" : replyLabel,
+  );
+  replyTab.title = d.web ? "网页直连不支持售前回复" : "自动回复规则";
+  show("careBanner", d.open_cases > 0);
+  text("careNumber", "有 " + d.open_cases + " 笔售后或异常订单需要核查");
   text("today", d.today);
   text("pending", d.pending);
-  text("stock", d.stock);
+  text("stock", d.deliverable_stock ?? d.stock);
   const pools = d.products.filter((p) => p.mode === "card");
   text(
     "shortage",
-    pools.filter((p) => p.stock < p.threshold).length + " 个商品低于阈值",
+    pools.filter((p) => p.enabled && p.stock < p.threshold).length +
+      " 个启用规格低于阈值",
   );
   show("stopNow", !!d.web?.enabled);
   show("replyHint", !!d.web);
@@ -301,6 +396,9 @@ function dashboard() {
           d.web.waiting +
           " 笔。" +
           reviewHint(d.web) +
+          (d.web.excluded
+            ? " 其中 " + d.web.excluded + " 笔未满足自动发货条件，请批量对账。"
+            : "") +
           (d.web.more ? " · 仅覆盖近期订单，较早的订单请另行核对。" : "")
         : "模拟环境仅消耗演示库存，不连接闲鱼。请勿录入真实凭据。",
   );
@@ -310,8 +408,11 @@ function dashboard() {
       .map((p) =>
         row(
           p.title,
-          itemLabel(p) + " · 阈值 " + p.threshold,
-          tag(p.stock + " 张", p.stock < p.threshold ? "warn" : "good"),
+          itemLabel(p) + (p.enabled ? " · 阈值 " + p.threshold : " · 已停用"),
+          tag(
+            p.stock + " 张",
+            !p.enabled ? "" : p.stock < p.threshold ? "warn" : "good",
+          ),
           button("补货", () => goCards(ref(p))),
         ),
       ),
@@ -340,7 +441,7 @@ bind("batchCheck", async () => {
     );
     $("missingRows").replaceChildren(
       ...r.untracked.map((o) =>
-        row("订单尾号 " + o.tail + " · 商品 " + o.item_id, o.reason),
+        row("订单尾号 " + o.tail + " · 商品 " + itemLabel(o), o.reason),
       ),
     );
     text(
@@ -382,8 +483,16 @@ const actionNames = {
   "check.refund": "售后异常",
   "check.unverified": "平台证据不足",
   "check.held": "需人工处理",
+  "sku.review": "首次出现时无规格规则，需人工核对",
   "web.enabled": "已开启自动发货",
   "web.stopped": "已停止自动发货",
+  "product.batch": "批量修改商品",
+  "resource.disk.warn": "数据盘空间不足",
+  "resource.disk.ok": "数据盘空间已恢复",
+  "resource.disk_unknown.warn": "数据盘读数不可用",
+  "resource.disk_unknown.ok": "数据盘读数恢复",
+  "resource.memory.warn": "常驻内存增长预警",
+  "resource.memory.ok": "常驻内存预警已解除",
   "product.saved": "已保存商品",
   "product.disabled": "已停用商品",
   "cards.import": "导入卡密",
@@ -415,9 +524,11 @@ const actionNames = {
   "check.matched": "已核实平台发货",
 };
 function historyRow(e) {
-  const label = e.action.startsWith("job.")
-    ? statuses[e.action.slice(4)]
-    : actionNames[e.action];
+  const label = e.action.startsWith("case.")
+    ? "售后 · " + (caseLabels[e.action.slice(5)] || "状态更新")
+    : e.action.startsWith("job.")
+      ? statuses[e.action.slice(4)]
+      : actionNames[e.action];
   return row(
     (label || e.action) + (e.count ? " · " + e.count + " 条" : ""),
     fmt(e.at) + (e.item_id ? " · 商品 " + e.item_id : ""),
@@ -499,8 +610,9 @@ async function detail(orderId) {
       }),
     );
   if (
-    ["review", "unmapped", "im_only", "held"].includes(j.status) ||
-    (flagged && j.status === "sent")
+    !j.case &&
+    (["review", "unmapped", "im_only", "held"].includes(j.status) ||
+      (flagged && j.status === "sent"))
   ) {
     const link = j.status === "unmapped";
     actions.append(
@@ -525,6 +637,7 @@ async function detail(orderId) {
       }),
     );
   }
+  drawCase(j);
   if (!box.open) box.showModal();
 }
 for (const s of [
@@ -598,13 +711,17 @@ async function jobs(snapshot = null) {
 }
 async function refresh(full = false) {
   const serial = ++sequence;
-  const d = await api("dashboard");
+  const d = await api(
+    view === "products" ? "dashboard?catalog=true" : "dashboard",
+  );
   if (serial !== sequence) return;
   state = d;
   dashboard();
   if (view === "home") await jobs(d);
   if (full) {
-    if (view === "products") products();
+    if (view === "products") filterRules();
+    if (view === "sales") await sales();
+    if (view === "care") await cases();
     if (view === "cards") {
       options($("pool"), state.products);
       await cards();
@@ -661,9 +778,14 @@ function verifyAdmin(reason) {
 bind("refresh", () => refresh(true));
 async function navigate(target) {
   view = target;
+  productSerial++;
   show("toast", false);
   document.documentElement.scrollTop = 0;
-  if (target !== "operations") clearSample();
+  if (target !== "operations") {
+    clearSample();
+    $("accept").reset();
+    $("verdict").replaceChildren();
+  }
 
   document
     .querySelectorAll("section")
@@ -671,10 +793,11 @@ async function navigate(target) {
   document.querySelectorAll("nav button").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view);
     if (b.dataset.view === view) {
-      text("heading", b.textContent.trim());
+      text("heading", view === "replies" ? "自动回复" : b.textContent.trim());
       b.setAttribute("aria-current", "page");
     } else b.removeAttribute("aria-current");
   });
+  setMore(false);
   await refresh(true);
 }
 document
@@ -875,6 +998,8 @@ bind(
     field("product", "item_id").readOnly = false;
     field("product", "sku_id").readOnly = false;
     productRevision = "new";
+    text("editorHeading", "新建商品");
+    productDirty = false;
     productSerial++;
     queueMicrotask(() => {
       if (state?.mock) field("product", "fee_unit").value = "yuan";
@@ -884,53 +1009,196 @@ bind(
   },
   "reset",
 );
+let visibleRules = [],
+  editingBatch = [],
+  productDirty = false;
+const selectedRules = new Map();
+function selectionState() {
+  const n = selectedRules.size;
+  $("editBatch").disabled = !n;
+  text("editBatch", n ? "批量修改 · " + n : "批量修改");
+  const count = visibleRules.filter((p) => selectedRules.has(ref(p))).length;
+  $("allRules").checked = !!count && count === visibleRules.length;
+  $("allRules").indeterminate = count > 0 && count < visibleRules.length;
+  $("allRules").disabled = !visibleRules.length || visibleRules.length > 100;
+}
+function selectRule(p, checked) {
+  if (checked && selectedRules.size >= 100 && !selectedRules.has(ref(p))) {
+    toast("一次最多选择 100 个规格", true);
+    return false;
+  }
+  if (checked) selectedRules.set(ref(p), p);
+  else selectedRules.delete(ref(p));
+  selectionState();
+  return true;
+}
+$("allRules").addEventListener("change", () => {
+  const checked = $("allRules").checked;
+  selectedRules.clear();
+  if (checked) for (const p of visibleRules) selectedRules.set(ref(p), p);
+  products();
+});
+async function editRule(p, copy = false) {
+  if (productDirty && !confirm("当前表单还未保存，放弃这些修改？")) return;
+  const seq = ++productSerial;
+  const info = await api("products/" + p.item_id + "?sku_id=" + p.sku_id);
+  if (seq !== productSerial || view !== "products") return;
+  productRevision = copy ? "new" : info.revision;
+  fill("product", copy ? { ...info, sku_id: "", enabled: false } : info);
+  if (!state.mock && !info.unit_price) field("product", "fee_unit").value = "";
+  field("product", "item_id").readOnly = !copy;
+  field("product", "sku_id").readOnly = !copy;
+  productDirty = copy;
+  text("editorHeading", copy ? "复制为新规则" : "编辑商品");
+  $("product").scrollIntoView?.({ block: "start" });
+  if (copy) {
+    field("product", "sku_id").focus({ preventScroll: true });
+    toast("请指定新商品或 SKU。副本默认停用，不会复制卡密。");
+  }
+  risk();
+}
+function ruleLine(p) {
+  const entry = node("div", null, "ruleLine");
+  const pick = node("input");
+  pick.type = "checkbox";
+  pick.checked = selectedRules.has(ref(p));
+  pick.setAttribute("aria-label", "选择 " + itemLabel(p));
+  pick.addEventListener("change", () => {
+    if (!selectRule(p, pick.checked)) pick.checked = false;
+  });
+  const label = node("label", null, "rulePick");
+  label.append(pick);
+  const body = node("div", null, "ruleBody");
+  const tags = node("div", null, "ruleTags");
+  tags.append(
+    tag(p.enabled ? "启用" : "停用", p.enabled ? "good" : ""),
+    tag(p.sku_id ? "SKU " + p.sku_id : "无规格"),
+  );
+  if (p.mode === "card")
+    tags.append(
+      tag(
+        "剩 " + p.stock + " 张",
+        p.enabled && p.stock < p.threshold ? "warn" : "",
+      ),
+    );
+  const note = [
+    modes[p.mode],
+    p.unit_price
+      ? "¥" + p.unit_price + " × 最多 " + p.max_qty + " 件"
+      : "未定价",
+    p.unit_cost ? "成本 ¥" + p.unit_cost : "成本未填",
+  ].join(" · ");
+  body.append(node("strong", p.title), tags, node("small", note));
+  const controls = node("div", null, "ruleActions");
+  controls.append(
+    button("编辑", () => editRule(p)),
+    button("复制", () => editRule(p, true)),
+  );
+  if (p.mode === "card") controls.append(button("补货", () => goCards(ref(p))));
+  entry.append(label, body, controls);
+  return entry;
+}
 function products() {
   const list = $("productList");
   const term = $("productQuery").value.trim().toLowerCase(),
     kind = $("productFilter").value;
-  const matches = state.products.filter(
+  visibleRules = state.products.filter(
     (p) =>
       (itemLabel(p) + " " + p.title).toLowerCase().includes(term) &&
       (kind === "all" ||
-        (kind === "low" && p.mode === "card" && p.stock < p.threshold) ||
+        (kind === "low" &&
+          p.enabled &&
+          p.mode === "card" &&
+          p.stock < p.threshold) ||
         (kind === "active" && p.enabled) ||
         (kind === "inactive" && !p.enabled)),
   );
-  list.replaceChildren(
-    ...matches.map((p) =>
-      row(
-        p.title,
-        itemLabel(p) +
-          (p.unit_price ? " · ¥" + p.unit_price + " × 最多 " + p.max_qty : "") +
-          " · " +
-          modes[p.mode] +
-          (p.mode === "card" ? " · 剩 " + p.stock + " 张" : ""),
-        tag(p.enabled ? "启用" : "停用", p.enabled ? "good" : ""),
-        button("编辑", async () => {
-          const seq = ++productSerial;
-          const info = await api(
-            "products/" + p.item_id + "?sku_id=" + p.sku_id,
-          );
-          if (seq !== productSerial) return;
-          productRevision = info.revision;
-          fill("product", { ...p, ...info });
-          if (!state.mock && !info.unit_price)
-            field("product", "fee_unit").value = "";
-          field("product", "item_id").readOnly = true;
-          field("product", "sku_id").readOnly = true;
-          $("product").scrollIntoView?.({ block: "nearest" });
-          risk();
-        }),
-      ),
-    ),
+  const groups = new Map();
+  for (const p of visibleRules) {
+    if (!groups.has(p.item_id)) groups.set(p.item_id, []);
+    groups.get(p.item_id).push(p);
+  }
+  text(
+    "catalogCount",
+    groups.size + " 个商品 · " + visibleRules.length + " 条规则",
   );
-  if (!matches.length)
+  list.replaceChildren();
+  for (const [item, group] of groups) {
+    const block = node("div", null, "productGroup");
+    const top = node("div", null, "groupTop");
+    top.append(
+      node("span", "ID " + item),
+      node("span", group.length + " 条规则"),
+    );
+    block.append(top, ...group.map(ruleLine));
+    list.append(block);
+  }
+  if (!visibleRules.length)
     list.textContent = state.products.length
       ? "未找到相关商品"
       : "请先添加商品";
+  selectionState();
 }
-$("productQuery").addEventListener("input", products);
-$("productFilter").addEventListener("change", products);
+function filterRules() {
+  selectedRules.clear();
+  products();
+}
+$("productQuery").addEventListener("input", filterRules);
+$("productFilter").addEventListener("change", filterRules);
+$("product").addEventListener("input", () => {
+  productDirty = true;
+  productSerial++;
+});
+$("editBatch").addEventListener("click", () => {
+  const rules = [...selectedRules.values()];
+  if (!rules.length) return;
+  editingBatch = rules;
+  $("batchForm").reset();
+  const hasFixed = rules.some((p) => p.mode === "fixed");
+  field("batchForm", "threshold").disabled = hasFixed;
+  text(
+    "batchHint",
+    "已选 " +
+      rules.length +
+      " 条规则。" +
+      (hasFixed ? "包含固定内容商品，仅可修改单位成本。" : ""),
+  );
+  $("batchSelection").replaceChildren(
+    ...rules.map((p) => node("div", p.title + " · " + itemLabel(p))),
+  );
+  $("ruleBatch").showModal();
+});
+form("batchForm", async () => {
+  const payload = {
+    rules: editingBatch.map(({ item_id, sku_id, revision }) => ({
+      item_id,
+      sku_id,
+      revision,
+    })),
+  };
+  if (value("batchForm", "unit_cost"))
+    payload.unit_cost = value("batchForm", "unit_cost");
+  if (
+    !field("batchForm", "threshold").disabled &&
+    value("batchForm", "threshold")
+  )
+    payload.threshold = Number(value("batchForm", "threshold"));
+  if (payload.threshold === undefined && payload.unit_cost === undefined)
+    return toast("请填写要修改的成本或阈值", true);
+  const auth = state.web?.enabled
+    ? await verifyAdmin(
+        "自动发货已开启，确认修改 " + payload.rules.length + " 条规则？",
+      )
+    : token;
+  if (!auth || !$("ruleBatch").open) return;
+  const r = await api("products/batch", "PUT", payload, false, auth);
+  $("ruleBatch").close();
+  if (editingBatch.some((p) => p.revision === productRevision) && !productDirty)
+    $("product").reset();
+  selectedRules.clear();
+  await refresh(true);
+  toast("已更新 " + r.updated + " 条规则");
+});
 form("product", async () => {
   const p = data("product");
   p.enabled = field("product", "enabled").checked;
@@ -963,6 +1231,17 @@ async function cards() {
       ? await api("cards?" + cardParams() + "&limit=51&offset=" + cardPage * 50)
       : [];
   if (seq !== cardsSerial) return;
+  const rule = state.products.find((p) => ref(p) === item);
+  text(
+    "poolSummary",
+    rule?.mode === "card"
+      ? (rule.enabled ? "已启用" : "已停用") +
+          " · 未使用 " +
+          rule.stock +
+          " 张 · 阈值 " +
+          rule.threshold
+      : "请选择卡密商品",
+  );
   table(
     "cardRows",
     rows
@@ -1327,7 +1606,13 @@ setInterval(async () => {
 }, 2500);
 
 let showAllFiles = false;
+let acceptanceSerial = 0;
+function clearVerdict() {
+  acceptanceSerial++;
+  $("verdict").replaceChildren();
+}
 function clearSample() {
+  clearVerdict();
   $("sample").value = "";
   $("sampleResult").replaceChildren();
 }
@@ -1351,7 +1636,9 @@ function renderReport(id, r, offline = false) {
     );
   if (r.failure) box.append(node("p", r.failure, "sample warn"));
   if (r.zero_verified)
-    box.append(node("p", "平台总数为零但返回了订单，已复核第二页为空且无下页。"));
+    box.append(
+      node("p", "平台总数为零但返回了订单，已复核第二页为空且无下页。"),
+    );
   for (const [why, n] of Object.entries(r.reasons))
     box.append(
       row(why, "", tag(n + " 笔", why === "字段与规则相符" ? "good" : "warn")),
@@ -1361,7 +1648,10 @@ function renderReport(id, r, offline = false) {
   for (const v of r.detail)
     list.append(
       row(
-        "第 " + v.row + " 笔 · " + v.spec +
+        "第 " +
+          v.row +
+          " 笔 · " +
+          v.spec +
           (v.status ? " · 状态码 " + v.status : ""),
         v.reason,
       ),
@@ -1389,6 +1679,8 @@ bind("reportFile", async () => {
 });
 function drawDiagnostics(d) {
   show("reportFile", d.direct);
+  showRuntime(d.runtime);
+  $("liveChoice").disabled = !d.direct || !d.online || !!state.web?.enabled;
   $("inspect").hidden = !d.direct || !d.online;
   text(
     "diagHint",
@@ -1405,6 +1697,7 @@ function drawDiagnostics(d) {
     push: "推送",
     poll: "轮询",
     backup_tick: "备份",
+    metrics: "资源监测",
   };
   $("workers").replaceChildren(
     ...d.workers.map((w) =>
@@ -1554,4 +1847,430 @@ bind("analyze", async () => {
   clearSample();
   const r = await api("diagnostics/analyze", "POST", { sample });
   if (view === "operations") renderReport("sampleResult", r, true);
+});
+
+// Use integer amounts returned by the server for accounting. Chart coordinates are display only.
+const yuan = (n) => (n == null ? "—" : "¥" + n);
+let series = [],
+  casePage = 0,
+  caseVersion = 0,
+  caseOrder = "",
+  caseSerial = 0,
+  chartSerial = 0;
+const caseLabels = {
+  investigate: "开始核查",
+  resolve: "完成核查",
+  record_refund: "登记累计退款",
+  reopen: "重新核查",
+  refunding: "退款处理中",
+  refund_reported: "平台提示退款成功",
+  unclear: "售后证据不完整",
+  terms: "规格或金额异常",
+  identity: "身份冲突",
+  unknown_im: "私信待查",
+  elsewhere: "平台已有发货记录",
+  closed: "交易关闭",
+};
+function drawCase(j) {
+  const c = j.case;
+  caseOrder = j.order_id;
+  caseVersion = c?.version || 0;
+  text(
+    "refundHint",
+    "实付 " +
+      yuan(j.paid_total) +
+      "，已有退款 " +
+      yuan(c?.refund || "0.00") +
+      "。填写退款后的累计金额，保存后不支持调减。",
+  );
+  $("caseBox").hidden =
+    j.mode === "reply" || ["sending", "im_ack"].includes(j.status);
+  $("caseBox").open = !!c || view === "care";
+  const choices = !c
+    ? ["investigate"]
+    : c.state === "resolved"
+      ? ["reopen"]
+      : [
+          ...(c.state === "open" ? ["investigate"] : []),
+          ...(j.paid_total &&
+          j.paid_total === j.expected_total &&
+          Number(j.paid_total) > Number(c.refund)
+            ? ["record_refund"]
+            : []),
+          "resolve",
+        ];
+  if (c?.state === "working" && choices.includes("record_refund"))
+    choices.reverse();
+  $("decision").reset();
+  field("decision", "action").replaceChildren(
+    ...choices.map((k) => new Option(caseLabels[k], k)),
+  );
+  refundLine();
+  $("caseCurrent").replaceChildren(
+    ...(c
+      ? [
+          row(
+            c.reason,
+            "累计退款 " + yuan(c.refund),
+            tag(c.label, c.state === "resolved" ? "good" : "warn"),
+          ),
+        ]
+      : []),
+  );
+  $("caseEntries").replaceChildren(
+    ...(c?.entries || []).map((x) =>
+      row(
+        x.action + " · " + fmt(x.at),
+        x.memo || "系统记录",
+        tag(yuan(x.refund)),
+      ),
+    ),
+  );
+}
+function refundLine() {
+  const yes = value("decision", "action") === "record_refund";
+  show("refundLine", yes);
+  show("refundHint", yes);
+  field("decision", "refund").required = yes;
+  if (!yes) field("decision", "refund").value = "";
+}
+field("decision", "action").addEventListener("change", refundLine);
+$("detail").addEventListener("close", () => {
+  $("decision").reset();
+  $("caseEntries").replaceChildren();
+  caseOrder = "";
+});
+form("decision", async () => {
+  const input = data("decision"),
+    id = caseOrder;
+  if (
+    !id ||
+    !confirm(
+      caseLabels[input.action] +
+        " · " +
+        id +
+        (input.refund ? " · 累计 ¥" + input.refund : "") +
+        "？仅登记本地处理结果，不发起平台退款。",
+    )
+  )
+    return;
+  await api("aftercare", "POST", {
+    order_id: id,
+    version: caseVersion,
+    ...input,
+  });
+  if ($("detail").open && id === caseOrder) await detail(id);
+  await refresh(true);
+  toast("核查记录已保存");
+});
+async function cases() {
+  const seq = ++caseSerial;
+  const r = await api(
+    "aftercare?status=" + $("caseFilter").value + "&offset=" + casePage * 50,
+  );
+  if (seq !== caseSerial) return;
+  if (!r.cases.length && casePage) {
+    casePage--;
+    return cases();
+  }
+  $("caseList").replaceChildren(
+    ...r.cases.map((j) =>
+      row(
+        j.case.reason + " · " + itemLabel(j),
+        j.order_id +
+          " · " +
+          fmt(j.case.updated_at) +
+          "\n实付 " +
+          yuan(j.paid_total || null) +
+          " · 登记退款 " +
+          yuan(j.case.refund),
+        tag(j.case.label, j.case.state === "resolved" ? "good" : "warn"),
+        button("详情", () => detail(j.order_id)),
+      ),
+    ),
+  );
+  if (!r.cases.length) text("caseList", "当前没有符合条件的订单");
+  $("casePrev").disabled = !casePage;
+  $("caseNext").disabled = !r.more;
+}
+bind(
+  "caseFilter",
+  async () => {
+    casePage = 0;
+    await cases();
+  },
+  "change",
+);
+bind("casePrev", async () => {
+  casePage--;
+  await cases();
+});
+bind("caseNext", async () => {
+  casePage++;
+  await cases();
+});
+function svgNode(type, attrs) {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", type);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+}
+function plot(id, values, index = -1) {
+  const div = $(id);
+  const w = Math.max(220, div.clientWidth || 500),
+    h = id === "trend" ? 170 : 95;
+  const max = Math.max(...values, 0);
+  if (!max) {
+    div.replaceChildren(node("small", "所选范围暂无此项数据"));
+    return;
+  }
+  const svg = svgNode("svg", {
+    viewBox: "0 0 " + w + " " + h,
+    preserveAspectRatio: "none",
+    "aria-hidden": "true",
+  });
+  const scale = (n) =>
+    n >= 100000000
+      ? Number((n / 100000000).toFixed(1)) + "亿"
+      : n >= 10000
+        ? Number((n / 10000).toFixed(1)) + "万"
+        : String(Number(n.toFixed(2)));
+  const gutter = 15 + 7 * Math.max(scale(max).length, scale(max / 2).length),
+    step = (w - gutter) / values.length,
+    inner = h - 22;
+  for (let i = 0; i <= 4; i++) {
+    const y = 11 + (inner * i) / 4;
+    if (
+      i === 0 ||
+      i === 4 ||
+      (i === 2 &&
+        max >= 2 &&
+        (id !== "trend" ||
+          !["orders", "consumed"].includes($("trendType").value) ||
+          max % 2 === 0))
+    ) {
+      const label = svgNode("text", {
+        x: gutter - 8,
+        y: y + 4,
+        "text-anchor": "end",
+        fill: "#526f70",
+        "font-size": 11,
+      });
+      label.textContent = scale((max * (4 - i)) / 4);
+      svg.append(label);
+    }
+    svg.append(
+      svgNode("line", {
+        x1: gutter,
+        x2: w,
+        y1: y,
+        y2: y,
+        stroke: "#dae6e2",
+        "stroke-dasharray": "4 5",
+      }),
+    );
+  }
+  const width = Math.min(54, step * 0.7);
+  values.forEach((v, i) => {
+    const height = Math.max(2, (inner * v) / max);
+    const rect = svgNode("rect", {
+      x: gutter + step * i + (step - width) / 2,
+      y: 11 + inner - height,
+      width,
+      height,
+      rx: Math.min(width / 4, 6),
+      fill: i === index ? "#0e6755" : v ? "#8acbb8" : "#cbd9d7",
+    });
+    const title = svgNode("title", {});
+    title.textContent = index >= 0 ? series[i].date + " · " + v : v + " MiB";
+    rect.append(title);
+    svg.append(rect);
+  });
+  if (index >= 0)
+    svg.addEventListener("click", (e) => {
+      const box = svg.getBoundingClientRect();
+      const x = ((e.clientX - box.left) * w) / box.width - gutter;
+      if (x < 0) return;
+      $("dayPicker").value = Math.min(values.length - 1, Math.floor(x / step));
+      trend();
+    });
+  div.replaceChildren(svg);
+}
+function trend() {
+  if (!series.length) return;
+  const key = $("trendType").value,
+    i = Number($("dayPicker").value),
+    day = series[i];
+  plot(
+    "trend",
+    series.map((d) => Number(d[key])),
+    i,
+  );
+  text(
+    "dayDetail",
+    day.date +
+      " · " +
+      day.orders +
+      " 单 / " +
+      day.units +
+      " 件 · 净销售额 " +
+      yuan(day.net) +
+      " · 登记退款 " +
+      yuan(day.refunds) +
+      " · 消耗 " +
+      day.consumed +
+      " 张卡密",
+  );
+}
+async function sales() {
+  const seq = ++chartSerial,
+    d = await api("analytics?days=" + $("salesRange").value);
+  if (seq !== chartSerial) return;
+  const t = d.totals;
+  for (const field of ["net", "gross", "profit"]) text(field, yuan(t[field]));
+  text("salesCount", t.orders + " 笔已发货 · " + t.units + " 件");
+  text("returns", "累计退款 " + yuan(t.refunds));
+  text("cost", "已知成本 " + yuan(t.cost));
+  text("consumed", t.consumed + " 张");
+  show("incomplete", t.missing_price + t.missing_cost > 0);
+  text(
+    "incomplete",
+    t.missing_price +
+      " 笔缺少核价记录，" +
+      t.missing_cost +
+      " 笔缺少成本。金额只含已核价订单，本期毛利暂不显示。",
+  );
+  series = d.daily;
+  $("dayPicker").max = series.length - 1;
+  $("dayPicker").value = series.length - 1;
+  text("fromDay", series[0].date);
+  text("lastDay", series.at(-1).date);
+  trend();
+  table(
+    "rankings",
+    d.ranking.map((p) => [
+      p.title + " · " + itemLabel(p),
+      String(p.units),
+      yuan(p.gross),
+      yuan(p.refunds),
+      yuan(p.net),
+      yuan(p.profit),
+      String(p.consumed),
+    ]),
+    "暂无已发货或消耗记录",
+  );
+}
+bind("salesRange", sales, "change");
+$("trendType").addEventListener("change", trend);
+$("dayPicker").addEventListener("input", trend);
+const mib = (n) => (n == null ? "暂无数据" : (n / 1048576).toFixed(1) + " MiB");
+let lastRuntime;
+$("resourceHistory").addEventListener("toggle", () => {
+  if ($("resourceHistory").open && lastRuntime) showRuntime(lastRuntime);
+});
+setInterval(async () => {
+  if (
+    view !== "operations" ||
+    !state ||
+    document.hidden ||
+    document.querySelector("dialog[open]")
+  )
+    return;
+  try {
+    const d = await api("diagnostics");
+    if (view === "operations") showRuntime(d.runtime);
+  } catch {
+    if (view === "operations")
+      text("monitorStamp", "刷新失败 · 当前为上次记录");
+  }
+}, 60000);
+function showRuntime(r) {
+  lastRuntime = r;
+  const s = r.sample;
+  text(
+    "monitorStamp",
+    "已运行 " +
+      Math.floor(r.uptime / 3600) +
+      " 小时 " +
+      (Math.floor(r.uptime / 60) % 60) +
+      " 分 · " +
+      fmt(s.at),
+  );
+  $("resources").replaceChildren(
+    ...[
+      ["常驻内存", mib(s.rss)],
+      ["相对启动时", mib(r.rss_delta)],
+      ["数据盘可用", mib(s.free)],
+      ["数据库 / WAL", mib(s.db) + " / " + mib(s.wal)],
+      ["文件描述符", s.fds ?? "—"],
+    ].map(([k, v]) => {
+      const n = node("div");
+      n.append(node("small", k), node("strong", v));
+      return n;
+    }),
+  );
+  show("healthWarnings", r.warnings.length > 0);
+  text("healthWarnings", r.warnings.join(" · "));
+  text(
+    "thresholds",
+    "每分钟采样，图中显示最近 60 次。保留窗口峰值 " +
+      mib(r.peak) +
+      "。可用空间低于 " +
+      mib(r.disk_warn) +
+      " 或常驻内存连续 3 次较启动增长至少 " +
+      mib(r.rss_warn) +
+      " 会预警。",
+  );
+  plot(
+    "rssPlot",
+    r.recent.map((x) =>
+      x.rss == null ? 0 : Number((x.rss / 1048576).toFixed(2)),
+    ),
+  );
+}
+bind("demoCheck", () => {
+  $("demoSample").click();
+  fill("accept", {
+    source: "sample",
+    tail: "0001",
+    item_id: "900001",
+    sku_id: "9901",
+    quantity: 2,
+    total: "17.00",
+    fee_unit: "yuan",
+    phase: "waiting",
+  });
+  $("verdict").replaceChildren();
+  toast("已载入下方脱敏样本和对应的订单值");
+});
+$("accept").addEventListener("input", clearVerdict);
+$("sample").addEventListener("input", clearVerdict);
+form("accept", async () => {
+  const p = data("accept");
+  p.quantity = Number(p.quantity);
+  if (p.source === "sample") {
+    p.sample = $("sample").value.trim();
+    if (!p.sample) {
+      $("replay").open = true;
+      return toast("先填入下方脱敏样本或载入演示单", true);
+    }
+  }
+  if (p.source === "sample") clearSample();
+  clearVerdict();
+  const seq = acceptanceSerial;
+  const r = await api("diagnostics/validate", "POST", p);
+  if (view !== "operations" || seq !== acceptanceSerial) return;
+  $("verdict").replaceChildren(
+    node(
+      "p",
+      (r.passed ? "已核对字段一致" : "存在未通过项") +
+        " · " +
+        r.seller_link +
+        "。" +
+        r.unit_hint,
+      "sample",
+    ),
+    ...Object.entries(r.checks).map(([k, ok]) =>
+      row(k, "", tag(ok ? "一致" : "请核查", ok ? "good" : "warn")),
+    ),
+  );
 });

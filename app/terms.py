@@ -124,6 +124,21 @@ def sku(row):
     return result if re.fullmatch(r"[1-9][0-9]{0,39}", result) else None
 
 
+def evidence_parts(row):
+    """Check the same optional containers for refund, amount and quantity conflicts."""
+    yield row
+    for name in ("itemInfo", "auctionInfo", "attributes", "attrs", "skuInfo", "sku"):
+        value = row.get(name)
+        if value is None or (name == "sku" and value in ({}, [], "")):
+            continue
+        yield value
+        if isinstance(value, dict):
+            for nested in ("skuInfo", "sku"):
+                child = value.get(nested)
+                if child not in (None, {}, [], ""):
+                    yield child
+
+
 def line_error(row):
     """Reject contradictory independent evidence even on final shipped reads."""
     qty = str(row.get("buyAmount"))
@@ -131,7 +146,7 @@ def line_error(row):
         total = cents(row.get("totalFee"))
     except ValueError:
         return "金额异常或缺失"
-    for part in (row, row.get("itemInfo"), row.get("auctionInfo"), row.get("skuInfo")):
+    for part in evidence_parts(row):
         if part is None:
             continue
         if not isinstance(part, dict):

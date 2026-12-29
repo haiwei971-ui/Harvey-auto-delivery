@@ -48,6 +48,14 @@
       <symbol id="ledger" viewBox="0 0 24 24">
         <path d="M5 3h14v18l-3-2-4 2-4-2-3 2zM9 8h6m-6 5h4" />
       </symbol>
+      <symbol id="bars" viewBox="0 0 24 24">
+        <path d="M3 3v18h18M8 16v-4m5 4V6m5 10V9" />
+      </symbol>
+      <symbol id="careIcon" viewBox="0 0 24 24">
+        <path d="M4 13v-2a8 8 0 0 1 16 0v5a5 5 0 0 1-5 5h-3" />
+        <rect x="3" y="11" width="4" height="6" rx="2" />
+        <rect x="17" y="11" width="4" height="6" rx="2" />
+      </symbol>
       <symbol id="clock" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9" />
         <path d="M12 7v5l4 2" />
@@ -82,24 +90,43 @@
         <div class="brand">
           <svg><use href="#logo" /></svg>Harvey
         </div>
-        <nav aria-label="主导航">
-          <button data-view="home" class="active">
+        <nav id="mainNav" aria-label="主导航">
+          <button data-short="首页" data-view="home" class="active">
             <svg><use href="#grid" /></svg>工作台
           </button>
-          <button data-view="products">
+          <button data-short="经营" data-view="sales">
+            <svg><use href="#bars" /></svg>经营分析
+          </button>
+          <button data-short="售后" data-view="care">
+            <svg><use href="#careIcon" /></svg>售后管理
+          </button>
+          <button data-short="商品" data-view="products">
             <svg><use href="#cube" /></svg>商品规则
           </button>
-          <button data-view="cards">
+          <button data-short="卡密" data-view="cards">
             <svg><use href="#card" /></svg>卡密库存
           </button>
-          <button data-view="replies">
-            <svg><use href="#msg" /></svg>自动回复
+          <button data-short="回复" data-view="replies">
+            <svg><use href="#msg" /></svg
+            ><span id="replyNavLabel">自动回复</span>
           </button>
-          <button data-view="operations">
+          <button data-short="诊断" data-view="operations">
             <svg><use href="#pulse" /></svg>诊断备份
           </button>
-          <button data-view="settings">
+          <button data-short="设置" data-view="settings">
             <svg><use href="#tune" /></svg>系统设置
+          </button>
+          <button
+            id="navMore"
+            aria-expanded="false"
+            aria-label="更多页面"
+            aria-controls="mainNav"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+              <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+              <circle cx="19" cy="12" r="1.5" fill="currentColor" /></svg
+            ><span id="moreLabel">更多</span>
           </button>
         </nav>
         <div class="sideInfo">
@@ -125,6 +152,10 @@
         </header>
         <div id="banner" hidden></div>
         <div id="workerAlert" role="alert" hidden></div>
+        <div class="bar healthAlert mb-5" id="resourceAlert" hidden>
+          <span id="resourceText" role="alert"></span
+          ><button data-view="operations">查看监测</button>
+        </div>
         <section id="home">
           <div class="metrics grid gap-4 grid-cols-2 xl:grid-cols-4 mb-5">
             <article class="panel hero">
@@ -134,12 +165,12 @@
             </article>
             <article class="panel">
               <svg class="metricIcon"><use href="#ledger" /></svg
-              ><span>今日出单</span><strong id="today">0</strong
-              ><small>北京时间 · 已付款订单</small>
+              ><span>今日收单</span><strong id="today">0</strong
+              ><small>本地记录 · 含待核对</small>
             </article>
             <article class="panel">
               <svg class="metricIcon"><use href="#card" /></svg
-              ><span>可用卡密</span><strong id="stock">0</strong
+              ><span>启用商品库存</span><strong id="stock">0</strong
               ><small id="shortage"></small>
             </article>
             <article class="panel">
@@ -148,6 +179,15 @@
               ><small>含待发、缺货、待核对</small>
             </article>
           </div>
+          <div id="careBanner" class="bar mb-5" hidden>
+            <span id="careNumber"></span
+            ><button data-view="care">查看售后 →</button>
+          </div>
+          <details class="panel mb-5" id="pendingOutside" hidden>
+            <summary id="outsideTitle"></summary>
+            <p id="outsideHint"></p>
+            <div id="outsideRows" class="max-h-80 overflow-auto"></div>
+          </details>
           <div class="quick mb-5">
             <button data-view="products">
               <svg class="icon"><use href="#cube" /></svg>配置商品</button
@@ -183,7 +223,7 @@
           </div>
           <div class="panel mb-5">
             <div class="bar">
-              <h2>发货与回复记录</h2>
+              <h2 id="ordersTitle" tabindex="-1">发货与回复记录</h2>
               <div class="actions">
                 <button id="recent" class="active">全部</button
                 ><button id="waiting">待处理</button
@@ -241,10 +281,116 @@
             </div>
           </div>
         </section>
+        <section id="sales" hidden>
+          <div class="bar mb-5">
+            <small>按首次成功发货日统计 · 北京时间</small
+            ><select id="salesRange" aria-label="统计周期" class="inlineSelect">
+              <option value="7">近 7 天</option>
+              <option value="30">近 30 天</option>
+              <option value="90">近 90 天</option>
+            </select>
+          </div>
+          <div class="grid gap-4 grid-cols-2 metrics mb-5" id="figures">
+            <article class="panel hero">
+              <span>净销售额</span><strong id="net">—</strong
+              ><small id="salesCount"></small>
+            </article>
+            <article class="panel">
+              <span>销售额</span><strong id="gross">—</strong
+              ><small id="returns"></small>
+            </article>
+            <article class="panel">
+              <span>估算毛利</span><strong id="profit">—</strong
+              ><small id="cost"></small>
+            </article>
+            <article class="panel">
+              <span>卡密消耗</span><strong id="consumed">—</strong
+              ><small>按实际绑定时间计入</small>
+            </article>
+          </div>
+          <p id="incomplete" class="sample" hidden></p>
+          <div class="panel mb-5">
+            <div class="bar">
+              <h2>每日趋势</h2>
+              <select class="inlineSelect" aria-label="趋势指标" id="trendType">
+                <option value="net">净销售额（元）</option>
+                <option value="orders">发货单数</option>
+                <option value="consumed">卡密消耗（张）</option>
+                <option value="refunds">登记退款（元）</option>
+              </select>
+            </div>
+            <div id="trend" class="plot"></div>
+            <div class="bar">
+              <small id="fromDay"></small><small id="lastDay"></small>
+            </div>
+            <input
+              type="range"
+              id="dayPicker"
+              min="0"
+              aria-label="查看单日数据"
+            />
+            <div id="dayDetail" class="sample" aria-live="polite"></div>
+          </div>
+          <div class="panel">
+            <div class="bar">
+              <h2>商品与规格排行</h2>
+              <small>按净销售额排序 · 前 20 名</small>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>商品 / 规格</th>
+                    <th>件数</th>
+                    <th>销售额</th>
+                    <th>退款</th>
+                    <th>净销售额</th>
+                    <th>毛利</th>
+                    <th>用码</th>
+                  </tr>
+                </thead>
+                <tbody id="rankings"></tbody>
+              </table>
+            </div>
+            <p>
+              净销售额按已核价发货金额减去登记的累计退款计算，退款归回原发货日。毛利再扣除收单时的单位成本
+              × 件数，未扣平台费用。售后核实前数据可能变化。
+            </p>
+          </div>
+        </section>
+        <section id="care" hidden>
+          <div class="panel">
+            <div class="bar">
+              <h2>售后与异常订单</h2>
+              <select
+                id="caseFilter"
+                class="inlineSelect"
+                aria-label="售后筛选"
+              >
+                <option value="active">未结案</option>
+                <option value="open">待核查</option>
+                <option value="working">处理中</option>
+                <option value="resolved">已结案</option>
+                <option value="all">全部记录</option>
+              </select>
+            </div>
+            <p>
+              这里跟踪已收单订单的退款、交易关闭和异常证据。其他问题可从工作台订单详情发起核查。记录只在本地保存，实际退款请在闲鱼处理。
+            </p>
+            <div id="caseList"></div>
+            <div class="actions mt-4">
+              <button id="casePrev">上一页</button
+              ><button id="caseNext">下一页</button>
+            </div>
+          </div>
+        </section>
         <section id="products" hidden>
           <div class="split">
             <div class="panel">
-              <h2>商品列表</h2>
+              <div class="bar">
+                <h2>商品与规格</h2>
+                <small id="catalogCount"></small>
+              </div>
               <p>
                 停用后，新订单进入待绑定。网页直连在取码前复核商品规则，规则变更的订单转人工处理。
               </p>
@@ -262,11 +408,17 @@
                   <option value="inactive">已停用</option>
                 </select>
               </div>
+              <div class="batchBar">
+                <label class="check"
+                  ><input type="checkbox" id="allRules" />选中筛选结果</label
+                >
+                <button type="button" id="editBatch" disabled>批量修改</button>
+              </div>
               <div id="productList"></div>
             </div>
             <form method="post" id="product" class="panel">
               <div class="bar">
-                <h2>编辑商品</h2>
+                <h2 id="editorHeading">新建商品</h2>
                 <button type="reset">新商品</button>
               </div>
               <label
@@ -328,6 +480,13 @@
                   <option value="fen">分 · 850 表示 8 元 5 角</option>
                 </select></label
               >
+              <label
+                >单位成本（元）<input
+                  name="unit_cost"
+                  maxlength="14"
+                  inputmode="decimal"
+                  placeholder="可留空，确认无成本时请填 0"
+              /></label>
               <div class="sample" id="calcHint"></div>
               <label
                 >发货模板<textarea
@@ -355,7 +514,10 @@
         </section>
         <section id="cards" hidden>
           <div class="panel mb-5">
-            <h2>选择商品</h2>
+            <div class="bar">
+              <h2>卡密库存</h2>
+              <small id="poolSummary"></small>
+            </div>
             <div class="pair">
               <label>商品<select id="pool"></select></label
               ><label
@@ -560,6 +722,19 @@
           </div>
         </section>
         <section id="operations" hidden>
+          <div class="panel mb-5">
+            <div class="bar">
+              <h2>运行监测</h2>
+              <small id="monitorStamp"></small>
+            </div>
+            <div id="resources" class="syncInfo"></div>
+            <div id="healthWarnings" hidden></div>
+            <details class="fold" id="resourceHistory">
+              <summary>常驻内存趋势与预警阈值</summary>
+              <p id="thresholds"></p>
+              <div class="plot" id="rssPlot"></div>
+            </details>
+          </div>
           <div class="split">
             <div class="panel">
               <div class="bar">
@@ -575,6 +750,87 @@
               <details class="fold">
                 <summary>查看接口记录</summary>
                 <div id="trace"></div>
+              </details>
+              <details class="fold" id="verifyLedger">
+                <summary>逐单验收协议字段</summary>
+                <p>
+                  将闲鱼订单页看到的实际值与已售列表逐项比较。真实查询仅在直连只读监听时开放，不扣卡，不发送消息。
+                </p>
+                <form method="post" id="accept">
+                  <label
+                    >比对数据来源<select name="source">
+                      <option value="sample">使用下方的脱敏样本</option>
+                      <option id="liveChoice" value="live">
+                        只读查询最近 3 页
+                      </option>
+                    </select></label
+                  >
+                  <div class="pair">
+                    <label
+                      >订单尾号<input
+                        name="tail"
+                        pattern="[0-9]{4}"
+                        maxlength="4"
+                        inputmode="numeric"
+                        required /></label
+                    ><label
+                      >订单状态<select name="phase">
+                        <option value="waiting">待发货</option>
+                        <option value="shipped">已发货</option>
+                        <option value="completed">交易完成</option>
+                        <option value="refunding">退款处理中</option>
+                        <option value="refund_reported">
+                          平台提示退款成功
+                        </option>
+                        <option value="closed">交易关闭</option>
+                      </select></label
+                    >
+                  </div>
+                  <div class="pair">
+                    <label
+                      >商品 ID<input
+                        name="item_id"
+                        inputmode="numeric"
+                        maxlength="40"
+                        required /></label
+                    ><label
+                      >SKU ID<input
+                        name="sku_id"
+                        inputmode="numeric"
+                        maxlength="40"
+                        placeholder="无规格留空"
+                    /></label>
+                  </div>
+                  <div class="pair">
+                    <label
+                      >购买件数<input
+                        name="quantity"
+                        type="number"
+                        required
+                        min="1"
+                        max="10"
+                        value="1" /></label
+                    ><label
+                      >订单实付（元）<input
+                        name="total"
+                        required
+                        inputmode="decimal"
+                        maxlength="14"
+                    /></label>
+                  </div>
+                  <label
+                    >接口总额单位<select name="fee_unit" required>
+                      <option value="">手动选择</option>
+                      <option value="yuan">元</option>
+                      <option value="fen">分</option>
+                    </select></label
+                  >
+                  <div class="actions">
+                    <button class="primary">开始比对</button
+                    ><button id="demoCheck" type="button">载入演示单</button>
+                  </div>
+                </form>
+                <div id="verdict" aria-live="polite"></div>
               </details>
               <details class="fold" id="replay">
                 <summary>分析脱敏样本</summary>
@@ -644,6 +900,34 @@
         <button class="primary w-full">验证并继续</button>
       </form>
     </dialog>
+    <dialog id="ruleBatch" aria-labelledby="ruleBatchTitle">
+      <div class="bar">
+        <h2 id="ruleBatchTitle">批量修改</h2>
+        <button type="button" data-close>关闭</button>
+      </div>
+      <p id="batchHint"></p>
+      <div id="batchSelection" class="sample"></div>
+      <form method="post" id="batchForm">
+        <label
+          >单位成本（元）<input
+            name="unit_cost"
+            inputmode="decimal"
+            maxlength="14"
+            placeholder="留空保留原值，可填 0"
+        /></label>
+        <label
+          >低库存阈值（张）<input
+            name="threshold"
+            type="number"
+            min="0"
+            max="1000000"
+            step="1"
+            placeholder="留空保留原值，仅适用于卡密商品"
+        /></label>
+        <p>仅影响所选规格。历史订单成本、发货模板、价格和启用状态保持原值。</p>
+        <button class="primary w-full">确认修改</button>
+      </form>
+    </dialog>
     <dialog id="detail" aria-labelledby="detailTitle">
       <div class="bar">
         <h2 id="detailTitle">订单详情</h2>
@@ -652,6 +936,34 @@
       <div id="identity"></div>
       <div class="sample" id="guide"></div>
       <div class="actions mt-3" id="jobActions"></div>
+      <details id="caseBox" class="fold">
+        <summary>售后核查与退款登记</summary>
+        <div id="caseCurrent"></div>
+        <p>
+          登记仅影响本地记录。发起核查会停止该单的待发任务，结案后也不会补发或回收卡密。
+        </p>
+        <form method="post" id="decision">
+          <label>操作<select name="action"></select></label>
+          <label id="refundLine" hidden
+            >已核实的累计退款（元）<input
+              name="refund"
+              inputmode="decimal"
+              maxlength="14"
+              placeholder="包含此前退款"
+          /></label>
+          <p id="refundHint" class="sample" hidden></p>
+          <label
+            >核查备注<textarea
+              name="memo"
+              rows="2"
+              required
+              maxlength="300"
+              placeholder="只记录处理依据，请勿填写卡密或个人信息"
+            ></textarea></label
+          ><button class="primary">保存核查记录</button>
+        </form>
+        <div id="caseEntries"></div>
+      </details>
       <h2 class="mt-7">最近处理记录</h2>
       <div id="timeline"></div>
     </dialog>

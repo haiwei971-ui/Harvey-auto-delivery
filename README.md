@@ -16,14 +16,23 @@
 
 ## 日常操作
 
+[逐单验收、售后核账和运行监测指南](docs/operations.md)包含可复现的模拟验收流程和报表口径。升级前建议先[备份并校验](docs/recovery.md)。
+
 | 场景 | 操作和结果 |
 | --- | --- |
-| 查漏单或异常 | 在工作台选择“需介入”，按订单号或商品 ID 搜索。详情展示买家尾号、卡密编号、处理建议和最近 40 条状态记录。 |
+| 检查协议 | 诊断备份中打开“逐单验收协议字段”，可加载演示单，或在直连只读状态对照订单详情。 |
+| 处理售后 | 按订单跟踪异常、记录核查依据和已核实的累计退款。仅在本地登记，不发起平台退款或回收已用卡密。 |
+| 核对收入 | 按 SKU 设定单位成本，在经营分析查看销售、退款、估算毛利和卡密消耗。 |
+| 查漏单或异常 | 工作台的“需介入”只统计已收单的本地记录。直连还要查看“平台待发但本地未收单”，按尾号在平台核对。详情展示买家尾号、卡密编号、处理建议和最近 40 条状态记录。 |
 | 私信已受理但平台状态不明 | 打开详情点“只读核对平台发货”。仅查近期已售列表，身份、状态和售后信息一致时更新本地结果。不会补发私信或再次提交发货。 |
 | 库存不足 | 首页库存概览点“补货”，粘贴卡密或读取 UTF-8 文本。先检查文件内重复、全库重复和缺货单数，再确认入库。最终数量以写事务为准。 |
-| 修改商品 | 按名称、ID、库存和启停状态筛选，编辑时查看买家收到的示例。若另一页面先保存了修改，旧表单会被拒绝，请重新打开商品。 |
+| 修改商品 | 按商品分组筛选规格，可复制为停用的新规则（不复制卡密），或批量修改最多 100 条规则的成本和低库存阈值。若另一页面先保存了修改，旧表单会被拒绝，请重新打开商品。 |
 | 需要停发 | 直连开启后可在顶部停止。等待中的直连订单转人工处理。已提交的网络请求无法撤回。 |
 | 排查误操作 | 系统设置显示最近 15 条管理操作。记录使用固定动作、标识和数目，导出动作仅表示请求被接受。 |
+
+在手机底部可直接进入首页、经营、售后和商品，点“更多”打开卡密、回复、诊断或设置。网页直连仅处理订单，关键词自动回复需使用模拟或自有网关模式。
+
+首页“启用商品库存”只计启用中的卡密规则。停用或切换成固定内容时，原有卡密仍保留。接口 `/api/dashboard` 的 `stock` 保留原库内计数，`deliverable_stock` 返回首页使用的数量。库存数并不保证订单能通过核验。
 
 **升级旧库**　请先保留全卷、原密钥和独立发货流水。首次启动发现单商品主键的旧库时，先创建加密快照，随后在写事务内迁移。原卡密绑定保留为第 1 张，无规格规则保留原商品 ID。实单规则全部停用，等待中的实单转人工，直连自动发货关闭。请重新确认真实单价、平台金额单位和履约范围。旧记录缺少金额证据时可能显示对账差异，不能据此补发。参阅[备份与恢复](docs/recovery.md)。
 
@@ -61,6 +70,7 @@ ssh -N -L 18000:127.0.0.1:8000 user@your-vps
 | `ADMIN_TOKEN` | 必填，24–256 个无空格可打印 ASCII 字符。建议随机 32 字节的十六进制串 |
 | `MOCK_MODE` | 默认 true。三种模式使用独立子目录 |
 | `HEARTBEAT_SECONDS` | 5–600 秒，默认 30 秒。模拟掉线也可在后台立即触发 |
+| `DISK_WARN_MB`、`RSS_GROWTH_MB` | 以 MiB 计，默认数据盘不足 512 时告警，常驻内存相对首次采样连续 3 次增长至少 128 时告警 |
 | `DATA_DIR` | Compose 固定为 /data，本地默认 ./data |
 | `DATA_KEY` | 可选 Fernet 密钥。首次启动未填写时，在当前模式数据目录生成权限 0600 的 data.key |
 | `XIANYU_GATEWAY`、`GATEWAY_TOKEN` | 只有选择自有网关时才填写，直连两项都留空。只填一项会暂停 |
@@ -123,6 +133,10 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/dashboard
 | [app/security.py](app/security.py) | 会话和撤销、敏感操作确认、失败限速、请求体限制 |
 | [app/config.py](app/config.py) | 环境变量及启动校验 |
 | [app/terms.py](app/terms.py) | 规格、数量、金额及一致性检查 |
+| [app/acceptance.py](app/acceptance.py) | 已售订单字段逐项验收和离线批量回归 |
+| [app/aftercare.py](app/aftercare.py) | 售后证据、核查状态、累计退款、版本控制 |
+| [app/analytics.py](app/analytics.py) | 发货日统计、按规格排行、卡密消耗与成本 |
+| [app/monitor.py](app/monitor.py) | Linux 进程、磁盘和 SQLite 用量监测 |
 | [app/diagnostics.py](app/diagnostics.py) | 实时结构诊断和离线样本分析 |
 | [app/backup_store.py](app/backup_store.py) 与 [app/backups.py](app/backups.py) | 在线备份、加密校验、离线恢复、库存隔离 |
 | [tests/test_operations.py](tests/test_operations.py) | 多件发货、诊断脱敏与备份恢复演练 |
@@ -137,6 +151,9 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/dashboard
 | [app/notifier.py](app/notifier.py) | Telegram、Bark、企业微信和通用 Webhook |
 | [web](web) | 原生 JavaScript、HTML、本地 Tailwind CSS 3.4.17 工具类和自定义样式 |
 | [tests/test_recovery.py](tests/test_recovery.py) | 断网、分页错位、重启、对账和真实计时器测试 |
+| [tests/test_release_guards.py](tests/test_release_guards.py) | 冲突证据、分页完整性、旧单与库存口径、批量编辑 |
+| [tests/test_business.py](tests/test_business.py) | 逐单验收、售后、销售报表、资源告警与恢复 |
+| [tests/realtime.py](tests/realtime.py) | 实际计时的模拟掉线恢复与资源采样 |
 | [tests/soak.py](tests/soak.py) | 加速时钟下的多轮离线回归 |
 | [tests/test_goofish.py](tests/test_goofish.py) | 离线验证网页直连的 HTTP、WebSocket 与异常恢复 |
 | [tests/test_delivery.py](tests/test_delivery.py) | 临时真实数据库测试，外部传输使用桩对象 |
@@ -232,9 +249,14 @@ CI 也会核实临时容器重建后旧会话失效、模拟订单仍然去重�
 PYTHONPATH=. python tests/soak.py
 ```
 
-默认用加速时间跑 2,880 轮，每轮间隔相当于 30 秒，覆盖 24 小时的业务时间。脚本用合成的 HTTP、私信和发货响应，实际执行 SQLite 读写、断线恢复和服务重建。它检查发送内容唯一性、订单号、库存、日志增长和 SQLite 完整性。可用 `SOAK_CYCLES=120` 缩短运行。该测试无法衡量真实账号可用性、外部网络延迟或连续运行一天的内存占用。另有不加速的后台计时器测试验证实际重连流程。
+默认用加速时间跑 2,880 轮，每轮间隔相当于 30 秒，覆盖 24 小时的业务时间。脚本用合成的 HTTP、私信和发货响应，实际执行 SQLite 读写、断线恢复和服务重建。它检查发送内容唯一性、订单号、库存、日志增长和 SQLite 完整性。可用 `SOAK_CYCLES=120` 缩短运行。该测试无法衡量真实账号可用性、外部网络延迟或连续运行一天的内存占用。另可运行以下离线验收和真实计时测试。后者默认用时约 10 分钟，使用本地协议桩，检查服务恢复、内存变化、文件描述符和发货一致性。
 
-移动端回归使用可选的 Playwright 测试依赖，临时生成模拟数据库和令牌，校验 6 种宽度、6 个页面、样本分析、窄屏详情与手动备份。已装 Chromium 时也可以直接设置 `CHROMIUM_PATH` 指向浏览器可执行文件。
+```bash
+python -m app.acceptance < tests/fixtures/synthetic-sales.json
+PYTHONPATH=. python tests/realtime.py
+```
+
+移动端回归使用可选的 Playwright 测试依赖，临时生成模拟数据库和令牌，校验 6 种宽度、8 个页面、售后登记、经营图表、复制与批量编辑、样本分析、窄屏详情和手动备份。GitHub Actions 也会执行此项检查。已装 Chromium 时也可以直接设置 `CHROMIUM_PATH` 指向浏览器可执行文件。
 
 ```bash
 python -m pip install playwright

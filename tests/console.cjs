@@ -126,6 +126,10 @@ const view = (id) =>
     $("analyze").click();
     await until(() => $("sampleResult").textContent.includes("字段与规则相符"));
     assert.equal($("sample").value, "");
+    $("demoCheck").click();
+    $("accept").requestSubmit();
+    await until(() => $("verdict").textContent.includes("已核对字段一致"));
+    assert($("resources").textContent.includes("常驻内存"));
     $("backupNow").click();
     await until(() => $("verifyModal").open);
     d.querySelector("#verify input").value = process.env.TEST_TOKEN;
@@ -149,7 +153,21 @@ const view = (id) =>
     $("event").requestSubmit();
     await until(() => $("orders").textContent.includes("人工处理"));
     assert.equal($("stock").textContent, "5");
-    console.log("UI PASS SKU, total, underpayment, diagnostics and backup");
+    $("orders").querySelector("button").click();
+    await until(() => $("detail").open);
+    d.querySelector("#decision textarea").value = "核实金额异常";
+    $("decision").requestSubmit();
+    await until(() => $("caseEntries").textContent.includes("核实金额异常"));
+    $("detail").close();
+    view("care");
+    await until(() => $("caseList").textContent.includes("处理中"));
+    view("sales");
+    await until(() => $("rankings").textContent.includes("demo-card"));
+    assert.equal($("profit").textContent, "—");
+    assert.equal($("consumed").textContent, "1 张");
+    console.log(
+      "UI PASS SKU, totals, aftercare, sales, acceptance, diagnostics and backup",
+    );
     view("replies");
     await until(() => $("replyList").textContent.includes("怎么发货"));
     $("tryReply").click();
@@ -165,6 +183,7 @@ const view = (id) =>
   } else {
     assert.equal($("stock").textContent, "0");
     assert($("simulate").hidden);
+    assert.equal($("replyNavLabel").textContent, "回复不可用");
     view("settings");
     await until(() => !$("webInfo").hidden);
     const cf = d.querySelector("#account input[name=cookie]");

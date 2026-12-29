@@ -34,6 +34,12 @@ FIELDS = (
     "isRefund",
     "inRefund",
     "refundStatus",
+    "refundAmount",
+    "refundId",
+    "refundFee",
+    "refundInfo",
+    "refundStatusMsg",
+    "afterSaleStatus",
 )
 
 
@@ -122,11 +128,15 @@ def report(
     }
 
 
-def analyze(text, rules):
+def unpack(text):
     try:
         obj = decode(text)
     except (ValueError, RecursionError, OverflowError):
         raise ValueError("JSON 无效、字段重复或嵌套过深") from None
+    return validate_page(obj)
+
+
+def validate_page(obj):
     if not isinstance(obj, dict):
         raise ValueError("需要单页已售订单 JSON 对象")
     page = obj.get("data", obj)
@@ -146,7 +156,9 @@ def analyze(text, rules):
     ):
         failure = "接口标识、权限或业务回执未通过"
     try:
-        read_page(page, 1)
+        batch, more = read_page(page, 1)
+        if more and len(batch) != 10:
+            raise WebError("非末页不足十笔，不能按固定步长翻页")
     except WebError as exc:
         failure = failure or str(exc)
     rows = page.get("items") if isinstance(page, dict) else []
@@ -154,4 +166,9 @@ def analyze(text, rules):
         rows = []
     if len(rows) > 10:
         raise ValueError("每次仅支持一页，最多 10 行")
+    return page, rows, failure
+
+
+def analyze(text, rules):
+    _, rows, failure = unpack(text)
     return report(rows, rules, failure=failure)

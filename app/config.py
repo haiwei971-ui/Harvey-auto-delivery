@@ -18,6 +18,9 @@ class Config:
     gateway_token: str = field(default="", repr=False)
     data_key: str = field(default="", repr=False)
 
+    disk_warn_mb: int = 512
+    rss_growth_mb: int = 128
+
     @property
     def direct(self):
         return not self.mock and not (self.gateway or self.gateway_token)
@@ -36,6 +39,8 @@ class Config:
             os.getenv("XIANYU_GATEWAY", "").rstrip("/"),
             os.getenv("GATEWAY_TOKEN", ""),
             os.getenv("DATA_KEY", ""),
+            int(os.getenv("DISK_WARN_MB", "512")),
+            int(os.getenv("RSS_GROWTH_MB", "128")),
         )
 
     def __post_init__(self):
@@ -50,6 +55,11 @@ class Config:
             )
         if not 5 <= self.heartbeat_seconds <= 600:
             raise ValueError("HEARTBEAT_SECONDS 超出范围")
+        if (
+            not 1 <= self.disk_warn_mb <= 10_000_000
+            or not 1 <= self.rss_growth_mb <= 1_000_000
+        ):
+            raise ValueError("资源预警阈值无效")
         if self.gateway:
             url = urlsplit(self.gateway)
             if (

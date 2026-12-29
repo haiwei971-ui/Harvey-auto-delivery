@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from sqlalchemy import update
 
+from .aftercare import before_hold
 from .database import Account, OrderLog, SyncState, WebBinding, record
 from .diagnostics import policies, reason_for, report
 from .goofish_transport import (
@@ -62,6 +63,9 @@ class GoofishClient(XianyuClient):
         self.prepared = None
         self.scanned = self.pending = self.excluded = 0
         self.more = False
+        # Publish only a masked, committed sync result. Lookups during a chat
+        # and diagnostics must never replace it with partial evidence.
+        self.untracked_snapshot = None
 
     @property
     def summary(self):
@@ -79,6 +83,7 @@ class GoofishClient(XianyuClient):
             "zero_verified": snapshot.get("zero_verified", False),
             "more": self.more,
             "recent": self.preview,
+            "untracked_snapshot": self.untracked_snapshot,
         }
 
     async def persist(self):
@@ -157,6 +162,7 @@ class GoofishClient(XianyuClient):
     async def pages(self, limit, anchors):
         rows = {}
         zero_verified = False
+        total_seen = None
         for page in range(1, limit + 1):
             res = await self.sold_page(page)
             try:
@@ -166,6 +172,19 @@ class GoofishClient(XianyuClient):
                     zero_verified = True
                 else:
                     batch, more = read_page(res, page)
+                if more and len(batch) != 10:
+                    raise WebError("非末页不足十笔，不能按固定步长翻页")
+                if "totalCount" in res and not zero_verified:
+                    count = int(str(res["totalCount"]).strip())
+                    if total_seen is not None and total_seen != count:
+                        raise WebError("翻页期间已售订单总数发生变化")
+                    total_seen = count
+                if (
+                    total_seen is not None
+                    and not more
+                    and len(rows) + len(batch) != total_seen
+                ):
+                    raise WebError("已售订单实收数量与平台总数不符")
             except WebError as exc:
                 bad = res.get("items") if isinstance(res, dict) else []
                 self.diagnostic = report(
@@ -239,7 +258,8 @@ class GoofishClient(XianyuClient):
             item = str(r.get("auctionId", ""))
             report.append(
                 {
-                    "tail": key[-4:],
+                    "tail": key[-4:] if len(key) > 4 else "—",
+                    "sku_id": sku(r) or "",
                     "item_id": item if NUMERIC.fullmatch(item) else "—",
                     "reason": "开启前已有订单"
                     if key in self.baseline
@@ -256,7 +276,7 @@ class GoofishClient(XianyuClient):
     def reason_for(self, row):
         return reason_for(row, self.policies, self.seller, self.since)
 
-    def events(self, rows):
+    def events(self, rows, *, include_unmapped=False):
         events = []
         for key, row in rows.items():
             if (
@@ -267,7 +287,11 @@ class GoofishClient(XianyuClient):
                 continue
             variant = sku(row)
             item = str(row["auctionId"])
-            if variant and (item, variant) not in self.policies:
+            if (
+                not include_unmapped
+                and variant
+                and (item, variant) not in self.policies
+            ):
                 continue
             events.append(
                 Event(
@@ -305,6 +329,7 @@ class GoofishClient(XianyuClient):
             or not eligible(row, self.seller, self.since, detailed=True)
             or not same_terms(row, job)
         ):
+            await before_hold(self.db, key, row, self.seller)
             raise Hold()
 
     @asynccontextmanager
@@ -383,6 +408,7 @@ class GoofishClient(XianyuClient):
         if not shipped(updated, self.seller, key, item_id, buyer_id) or not same_terms(
             updated, job
         ):
+            await before_hold(self.db, key, updated, self.seller)
             raise Hold()
 
     async def close(self):

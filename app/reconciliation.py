@@ -4,7 +4,16 @@ import time
 
 from sqlalchemy import select
 
-from .database import Account, Notice, OrderCheck, OrderLog, SyncState, record
+from . import aftercare
+from .database import (
+    Account,
+    Notice,
+    OrderCheck,
+    OrderLog,
+    ServiceCase,
+    SyncState,
+    record,
+)
 from .sold_orders import eligible, refund_clear, same_record, shipped
 from .terms import same_terms
 
@@ -65,7 +74,8 @@ async def compare(s, rows, seller, since, *, manual=False, only=None):
     now = time.time()
     query = select(OrderLog).where(
         OrderLog.order_id.in_([only] if only else list(rows)),
-        OrderLog.status.not_in(("confirmed", "sending", "im_ack", "ignored")),
+        OrderLog.status.not_in(("sending", "im_ack", "ignored")),
+        OrderLog.mode != "reply",
     )
     jobs = {j.order_id: j for j in await s.scalars(query)}
     if manual and not only:
@@ -84,6 +94,12 @@ async def compare(s, rows, seller, since, *, manual=False, only=None):
             select(OrderCheck).where(OrderCheck.order_id.in_(list(jobs)))
         )
     }
+    cases = {
+        r.order_id: r
+        for r in await s.scalars(
+            select(ServiceCase).where(ServiceCase.order_id.in_(list(jobs)))
+        )
+    }
     counts = {
         "compared": len(jobs),
         "resolved": 0,
@@ -93,7 +109,23 @@ async def compare(s, rows, seller, since, *, manual=False, only=None):
     }
     new_issues = 0
     for key, job in jobs.items():
-        result = observation(job, rows.get(key), seller, since)
+        row = rows.get(key)
+        result = observation(job, row, seller, since)
+        evidence = aftercare.signal(
+            job,
+            row,
+            seller,
+            "" if job.status == "confirmed" and result == "elsewhere" else result,
+        )
+        if (
+            not evidence
+            and key in cases
+            and result in {"matched", "waiting", "pending", "held", "elsewhere"}
+        ):
+            cases[key].continuous = False
+        case, opened = aftercare.observe(s, job, evidence, cases.get(key))
+        if job.status == "confirmed" and not opened:
+            continue
         old = previous.get(key)
         changed = old is None or old.result != result
         # A remote shipping flag alone cannot prove an IM with a key was received.
@@ -108,11 +140,13 @@ async def compare(s, rows, seller, since, *, manual=False, only=None):
         if result == "outside":
             counts["outside"] += 1
         attention = result not in ("matched", "waiting")
+        if case and case.state == "resolved" and not opened:
+            attention = False
         if attention:
             counts["flagged"] += 1
-            if changed:
+            if changed or opened:
                 record(s, "check." + result, order=key, item=job.item_id)
-                if not old or not old.attention:
+                if opened or not old or not old.attention:
                     new_issues += 1
         if not old:
             old = OrderCheck(order_id=key)

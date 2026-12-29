@@ -18,7 +18,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import defer
 
-from . import backup_store
+from . import acceptance, aftercare, analytics, backup_store
 from .config import Config
 from .database import (
     Account,
@@ -29,7 +29,10 @@ from .database import (
     Notice,
     OrderCheck,
     OrderLog,
+    ProductCost,
     ProductRule,
+    SaleFact,
+    ServiceCase,
     SyncState,
     record,
     stock,
@@ -57,6 +60,7 @@ class Product(Input):
     revision: str | None = Field(default=None, pattern=r"^(new|[0-9a-f]{64})$")
     item_id: Identifier
     sku_id: Sku = ""
+    unit_cost: str = Field(default="", max_length=14)
     unit_price: str = Field(default="", max_length=14)
     fee_unit: Literal["yuan", "fen"] = "yuan"
     max_qty: int = Field(ge=1, le=10, default=1)
@@ -65,6 +69,36 @@ class Product(Input):
     template: str = Field(min_length=1, max_length=4000)
     threshold: int = Field(ge=0, le=1000000, default=5)
     enabled: bool = True
+
+
+class RuleVersion(Input):
+    item_id: Identifier
+    sku_id: Sku = ""
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RuleBatch(Input):
+    rules: list[RuleVersion] = Field(min_length=1, max_length=100)
+    threshold: int | None = Field(default=None, strict=True, ge=0, le=1000000)
+    unit_cost: str | None = Field(default=None, max_length=14)
+
+
+def unit_cost_cents(value):
+    if value in ("0", "0.0", "0.00"):
+        return 0
+    return cents(value) if value else None
+
+
+async def store_cost(s, product, value):
+    cost = await s.get(ProductCost, (product.item_id, product.sku_id))
+    if value is None:
+        if cost:
+            await s.delete(cost)
+        return
+    if not cost:
+        cost = ProductCost(item_id=product.item_id, sku_id=product.sku_id)
+        s.add(cost)
+    cost.cents = value
 
 
 class Cards(Input):
@@ -100,6 +134,13 @@ class Login(Input):
 
 class OrderRef(Input):
     order_id: str = Field(min_length=1, max_length=110)
+
+
+class Decision(OrderRef):
+    version: int = Field(strict=True, ge=0)
+    action: Literal["investigate", "resolve", "reopen", "record_refund"]
+    memo: str = Field(min_length=1, max_length=300)
+    refund: str = Field(default="", max_length=14)
 
 
 class Resolve(OrderRef):
@@ -203,13 +244,16 @@ def create_app(config=None, client=None, workers=True):
     discrepancy = OrderLog.order_id.in_(
         select(OrderCheck.order_id).where(OrderCheck.attention.is_(True))
     )
-    needs_action = OrderLog.status.in_(attention) | discrepancy
+    open_cases = OrderLog.order_id.in_(
+        select(ServiceCase.order_id).where(ServiceCase.state != "resolved")
+    )
+    needs_action = OrderLog.status.in_(attention) | discrepancy | open_cases
 
     def history_view(e):
         return {"at": e.at, "action": e.action, "item_id": e.item_id, "count": e.count}
 
     @api.get("/dashboard")
-    async def dashboard(svc=service_dep):
+    async def dashboard(catalog: bool = False, svc=service_dep):
         start = (
             datetime.now(CHINA)
             .replace(hour=0, minute=0, second=0, microsecond=0)
@@ -220,13 +264,20 @@ def create_app(config=None, client=None, workers=True):
             # Read all counters and recent rows from one snapshot.
             await (await s.connection()).exec_driver_sql("BEGIN")
             a = await s.get(Account, 1)
-            items = (
-                await s.scalars(
-                    select(ProductRule)
-                    .options(defer(ProductRule.template))
-                    .order_by(ProductRule.item_id, ProductRule.sku_id)
-                )
-            ).all()
+            listing = select(ProductRule).order_by(
+                ProductRule.item_id, ProductRule.sku_id
+            )
+            if not catalog:
+                listing = listing.options(defer(ProductRule.template))
+            items = (await s.scalars(listing)).all()
+            costs = (
+                {
+                    (r.item_id, r.sku_id): r.cents
+                    for r in await s.scalars(select(ProductCost))
+                }
+                if catalog
+                else {}
+            )
             counts = {
                 (item, sku): n
                 for item, sku, n in await s.execute(
@@ -272,6 +323,12 @@ def create_app(config=None, client=None, workers=True):
                 ],
                 "connection": svc.connection.stats(await s.get(SyncState, 1)),
                 "workers": svc.worker_status(),
+                "resource_warnings": svc.monitor.view()["warnings"],
+                "open_cases": await s.scalar(
+                    select(func.count())
+                    .select_from(ServiceCase)
+                    .where(ServiceCase.state != "resolved")
+                ),
                 "discrepancies": await s.scalar(
                     select(func.count())
                     .select_from(OrderCheck)
@@ -284,6 +341,11 @@ def create_app(config=None, client=None, workers=True):
                 "today": today,
                 "pending": pending,
                 "stock": sum(counts.values()),
+                "deliverable_stock": sum(
+                    counts.get((p.item_id, p.sku_id), 0)
+                    for p in items
+                    if p.enabled and p.mode == "card"
+                ),
                 "settings": {
                     "channel": a.channel,
                     "configured": bool(a.endpoint),
@@ -304,6 +366,14 @@ def create_app(config=None, client=None, workers=True):
                         "enabled": p.enabled,
                         "threshold": p.threshold,
                         "stock": counts.get((p.item_id, p.sku_id), 0),
+                        **(
+                            {
+                                "revision": revision(p),
+                                "unit_cost": money(costs.get((p.item_id, p.sku_id))),
+                            }
+                            if catalog
+                            else {}
+                        ),
                     }
                     for p in items
                 ],
@@ -421,6 +491,7 @@ def create_app(config=None, client=None, workers=True):
             )
             return {
                 **job_view(row),
+                "case": await aftercare.details(s, svc.db, order_id),
                 "check": check_view(await s.get(OrderCheck, order_id)),
                 "card_ids": list(
                     await s.scalars(
@@ -474,12 +545,19 @@ def create_app(config=None, client=None, workers=True):
             if not job:
                 raise HTTPException(404, "未找到订单")
             check = await s.get(OrderCheck, job.order_id)
+            case = await s.get(ServiceCase, job.order_id)
+            if case and (
+                data.action == "bind" or case.state != "open" or case.version != 1
+            ):
+                raise HTTPException(409, "请在售后记录中核对最新版本")
             if (
                 job.status in {"review", "im_only", "held"}
                 or (job.status == "sent" and check and check.attention)
             ) and data.action == "confirm":
                 if check:
                     check.attention = False
+                if case and case.state != "resolved":
+                    aftercare.close(s, case, job, check)
                 record(s, "manual.confirm", order=job.order_id, item=job.item_id)
                 job.status = "confirmed"
                 job.finished_at = time.time()
@@ -492,6 +570,12 @@ def create_app(config=None, client=None, workers=True):
                 )
                 if problem:
                     raise HTTPException(409, REASONS[problem])
+                cost = await s.get(ProductCost, (job.item_id, job.sku_id))
+                s.add(
+                    SaleFact(
+                        order_id=job.order_id, unit_cost=cost.cents if cost else None
+                    )
+                )
                 job.unit_cents, job.fee_unit = rule.unit_cents, rule.fee_unit
                 if rule.unit_cents:
                     job.paid_cents = cents(job.fee_raw, rule.fee_unit)
@@ -500,6 +584,50 @@ def create_app(config=None, client=None, workers=True):
             else:
                 raise HTTPException(409, "状态已变化，请刷新")
         return {"ok": True}
+
+    @api.get("/aftercare")
+    async def service_cases(
+        status: Literal["active", "open", "working", "resolved", "all"] = "active",
+        offset: int = Query(0, ge=0, le=10000000),
+        svc=service_dep,
+    ):
+        q = (
+            select(ServiceCase, OrderLog)
+            .join(OrderLog, ServiceCase.order_id == OrderLog.order_id)
+            .options(defer(OrderLog.body))
+        )
+        if status == "active":
+            q = q.where(ServiceCase.state != "resolved")
+        elif status != "all":
+            q = q.where(ServiceCase.state == status)
+        async with svc.db.session() as s:
+            rows = (
+                await s.execute(
+                    q.order_by(ServiceCase.updated_at.desc(), ServiceCase.order_id)
+                    .offset(offset)
+                    .limit(51)
+                )
+            ).all()
+            return {
+                "cases": [
+                    {**job_view(j), "case": aftercare.summary(c)} for c, j in rows[:50]
+                ],
+                "more": len(rows) > 50,
+            }
+
+    @api.post("/aftercare")
+    async def handle_case(data: Decision, svc=service_dep):
+        try:
+            async with svc.control, svc.db.write() as s:
+                return await aftercare.update(s, svc.db, data)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @api.get("/analytics")
+    async def sales(days: int = Query(7, ge=1, le=90), svc=service_dep):
+        async with svc.db.session() as s:
+            await (await s.connection()).exec_driver_sql("BEGIN")
+            return await analytics.overview(s, days)
 
     def revision(p):
         # Each save re-encrypts the template with a fresh IV, including metadata changes.
@@ -544,6 +672,7 @@ def create_app(config=None, client=None, workers=True):
         return {
             "direct": bool(web),
             "online": svc.online,
+            "runtime": svc.monitor.view(),
             "snapshot": web.diagnostic if web else None,
             "trace": list(reversed(web.api.trace)) if web else [],
             "im": web.im_stage if web else "未连接直连适配器",
@@ -557,22 +686,40 @@ def create_app(config=None, client=None, workers=True):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
+    @api.post("/diagnostics/validate")
+    async def validate(data: acceptance.Expectation, svc=service_dep):
+        try:
+            cents(data.total)
+            if data.source == "sample":
+                return acceptance.evaluate(data, acceptance.sample_page(data.sample))
+            if data.sample:
+                raise HTTPException(422, "实单检查不能同时提交样本")
+            async with svc.control:
+                if not svc.web or not svc.online or svc.web.since:
+                    raise HTTPException(409, "仅限网页直连在线且处于只读监听时验收")
+                rows = await scan_for_diagnosis(svc)
+                return acceptance.evaluate(data, rows, svc.web.seller)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def scan_for_diagnosis(svc):
+        if svc.manual_scan > time.monotonic():
+            raise HTTPException(429, "请在 30 秒后再次查询")
+        svc.manual_scan = time.monotonic() + 30
+        try:
+            rows = await asyncio.wait_for(svc.web.scan(), 30)
+            await svc.web.persist()
+            return rows
+        except Exception as exc:
+            await svc.read_error(exc, "订单诊断未通过")
+            raise HTTPException(409, "诊断未完成，已暂停，请检查最新接口记录") from None
+
     @api.post("/diagnostics/probe")
     async def inspect_orders(svc=service_dep):
         async with svc.control:
             if not svc.web or not svc.online:
                 raise HTTPException(409, "请先在直连模式完成账号检测")
-            if svc.manual_scan > time.monotonic():
-                raise HTTPException(429, "请在 30 秒后再次查询")
-            svc.manual_scan = time.monotonic() + 30
-            try:
-                await asyncio.wait_for(svc.web.scan(), 30)
-                await svc.web.persist()
-            except Exception as exc:
-                await svc.read_error(exc, "订单诊断未通过")
-                raise HTTPException(
-                    409, "诊断未完成，已暂停，请检查最新接口记录"
-                ) from None
+            await scan_for_diagnosis(svc)
             return await diagnostics(svc)
 
     @api.get("/products/{item_id}")
@@ -581,7 +728,9 @@ def create_app(config=None, client=None, workers=True):
             p = await s.get(ProductRule, (item_id, sku_id))
             if not p:
                 raise HTTPException(404, "未找到商品")
+            cost = await s.get(ProductCost, (p.item_id, p.sku_id))
             return {
+                "unit_cost": money(cost.cents if cost else None),
                 "template": svc.db.open(p.template),
                 "revision": revision(p),
                 "title": p.title,
@@ -594,6 +743,42 @@ def create_app(config=None, client=None, workers=True):
                 "threshold": p.threshold,
                 "enabled": p.enabled,
             }
+
+    @api.put("/products/batch")
+    async def batch_rules(data: RuleBatch, request: Request, svc=service_dep):
+        keys = {(r.item_id, r.sku_id) for r in data.rules}
+        if len(keys) != len(data.rules):
+            raise HTTPException(422, "不能重复选择同一规格")
+        if data.threshold is None and data.unit_cost is None:
+            raise HTTPException(422, "请选择需要修改的字段")
+        try:
+            cost = unit_cost_cents(data.unit_cost)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if data.unit_cost is not None and cost is None:
+            raise HTTPException(422, "批量设置成本不能为空")
+        async with svc.control, svc.db.write() as s:
+            if svc.web and svc.web.since:
+                require_master(request)
+            products = []
+            for item in data.rules:
+                p = await s.get(ProductRule, (item.item_id, item.sku_id))
+                if not p or item.revision != revision(p):
+                    raise HTTPException(409, "商品已变更，整批未保存，请刷新后重新选择")
+                if data.threshold is not None and p.mode != "card":
+                    raise HTTPException(422, "库存阈值只能用于卡密商品，整批未保存")
+                products.append(p)
+            for p in products:
+                if data.threshold is not None:
+                    p.threshold = data.threshold
+                    remaining = await stock(s, p.item_id, p.sku_id)
+                    p.low = p.low and remaining < p.threshold
+                if cost is not None:
+                    await store_cost(s, p, cost)
+                # Keep single-rule and bulk optimistic concurrency in sync.
+                p.template = svc.db.seal(svc.db.open(p.template))
+            record(s, "product.batch", count=len(products))
+        return {"updated": len(products)}
 
     @api.put("/products")
     async def save_product(data: Product, request: Request, svc=service_dep):
@@ -617,6 +802,7 @@ def create_app(config=None, client=None, workers=True):
             raise HTTPException(422, "固定内容仅支持单件")
         try:
             price = cents(data.unit_price) if data.unit_price else None
+            unit_cost = unit_cost_cents(data.unit_cost)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if (
@@ -667,6 +853,8 @@ def create_app(config=None, client=None, workers=True):
                 data.threshold,
                 data.enabled,
             )
+            if "unit_cost" in data.model_fields_set:
+                await store_cost(s, p, unit_cost)
             p.template = svc.db.seal(data.template)
             s.add(p)
             if await stock(s, p.item_id, p.sku_id) >= p.threshold:

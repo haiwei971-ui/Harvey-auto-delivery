@@ -9,7 +9,7 @@ from logging.handlers import RotatingFileHandler
 
 from sqlalchemy import func, select
 
-from . import backup_store
+from . import backup_store, monitor
 from .database import (
     Account,
     AutoReplyRule,
@@ -18,8 +18,11 @@ from .database import (
     History,
     Notice,
     OrderLog,
+    ProductCost,
     ProductRule,
     RecoveryBlock,
+    SaleFact,
+    ServiceCase,
     SyncState,
     WebBinding,
     record,
@@ -46,6 +49,7 @@ async def note(s, message):
 class DeliveryService:
     def __init__(self, db: Database, client: XianyuClient):
         self.db = db
+        self.monitor = monitor.Monitor(db.config)
         self.client = client
         self.web = client if isinstance(client, GoofishClient) else None
         self.online = False
@@ -93,12 +97,29 @@ class DeliveryService:
             (self.step, 0.4),
             (self.push, 0.8),
             (self.backup_tick, 3600),
+            (self.metrics, monitor.INTERVAL),
         ]:
             if fn in (self.poll, self.reconnect) and self.db.config.mock:
                 continue
             self.tasks.append(
                 asyncio.create_task(self.loop(fn, interval), name=fn.__name__)
             )
+
+    async def metrics(self):
+        sample = await asyncio.to_thread(monitor.read_usage, self.db.root)
+        m = self.monitor
+        current = m.observe(sample)
+        if current == m.active:
+            return
+        async with self.db.write() as s:
+            for name in sorted(current ^ m.active):
+                active = name in current
+                record(s, "resource." + name + (".warn" if active else ".ok"))
+                await note(
+                    s,
+                    ("资源预警 · " if active else "预警解除 · ") + monitor.LABELS[name],
+                )
+        m.active = current
 
     async def backup_tick(self):
         try:
@@ -207,6 +228,7 @@ class DeliveryService:
                     self.web.im_stage = "尚未检测"
                     self.web.diagnostic = None
                     self.web.preview = []
+                    self.web.untracked_snapshot = None
                     self.web.scanned = self.web.pending = self.web.excluded = 0
                     self.web.more = False
                     if cookie is not None:
@@ -341,10 +363,22 @@ class DeliveryService:
                 progress.coverage = coverage
             await compare(s, rows, web.seller, web.since)
             if coverage == "ok" and not web.stopping.is_set():
-                for evt in web.events(rows):
+                for evt in web.events(rows, include_unmapped=True):
                     await self.ingest(s, evt)
             progress.last_ok = now
             progress.anchors = json.dumps(list(rows)[:5])
+            await s.flush()
+            known = set(
+                await s.scalars(
+                    select(OrderLog.order_id).where(OrderLog.order_id.in_(list(rows)))
+                )
+            )
+            snapshot = {
+                "at": now,
+                "more": web.more,
+                "orders": web.untracked(rows, known),
+            }
+        web.untracked_snapshot = snapshot
 
     async def poll(self):
         if self.web:
@@ -428,6 +462,20 @@ class DeliveryService:
         paid = None
         if evt.kind == "paid":
             product = await s.get(ProductRule, (evt.item_id, evt.sku_id))
+            deferred = None
+            if self.web:
+                # Keep first observations across restarts and restore. A later
+                # product edit must never silently release a previously excluded order.
+                deferred = await s.get(RecoveryBlock, ("sku_review", key))
+                if not product and evt.sku_id:
+                    if not deferred:
+                        s.add(RecoveryBlock(kind="sku_review", value=key))
+                        record(s, "sku.review", order=key, item=evt.item_id)
+                        await note(
+                            s,
+                            f"商品 {evt.item_id} / {evt.sku_id} 无规则，请人工核对，新增规则不会自动补发",
+                        )
+                    return "excluded"
             problem = terms_error(
                 product, evt.quantity, evt.paid_amount, real=not self.db.config.mock
             )
@@ -438,14 +486,21 @@ class DeliveryService:
                         paid = cents(evt.paid_amount, product.fee_unit)
                     except ValueError:
                         problem = "amount"
+                if deferred:
+                    state = "held"
+                    record(s, "sku.review", order=key, item=evt.item_id)
+                    await note(
+                        s,
+                        f"商品 {evt.item_id} / {evt.sku_id} 首次收单时没有对应规则，请人工核实",
+                    )
                 if problem:
                     state = "held"
                     record(s, "terms." + problem, order=key, item=evt.item_id)
             else:
-                state, mode, body = "unmapped", "unmapped", ""
+                state, mode, body = ("held" if deferred else "unmapped"), "unmapped", ""
             if problem:
                 await note(s, f"新付款 · 商品 {evt.item_id} {REASONS[problem]}，请核对")
-            else:
+            elif not deferred:
                 await note(s, f"收到付款 · 商品 {evt.item_id} × {evt.quantity}")
         else:
             rules = (
@@ -471,6 +526,9 @@ class DeliveryService:
             mode, body = "reply", rule.answer if rule else ""
             if not rule:
                 state = "ignored"
+        if evt.kind == "paid" and product and product.enabled:
+            cost = await s.get(ProductCost, (evt.item_id, evt.sku_id))
+            s.add(SaleFact(order_id=key, unit_cost=cost.cents if cost else None))
         delay = random.uniform(account.delay_min, account.delay_max)
         s.add(
             OrderLog(
@@ -548,6 +606,11 @@ class DeliveryService:
                 return
             job = await self.next_ready(s, now)
             if not job or (expected and job.order_id != expected):
+                return
+            if await s.get(ServiceCase, job.order_id):
+                job.status = "held"
+                record(s, "preflight.failed", order=job.order_id, item=job.item_id)
+                await note(s, "此单存在售后记录，已暂停发货，请人工核实")
                 return
             if self.web:
                 if (

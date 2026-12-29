@@ -86,6 +86,11 @@ def check(conn, db):
         )
     if not required <= tables:
         raise ValueError("表缺失")
+    business = {"sale_facts", "product_costs", "service_cases", "case_entries"}
+    if not legacy and business & tables:
+        if not business <= tables:
+            raise ValueError("售后或经营数据表不完整")
+        check_business(conn)
     conditions = "" if legacy else " OR j.sku_id<>c.sku_id OR c.slot>j.quantity"
     if conn.execute(
         """SELECT 1 FROM cards c LEFT JOIN jobs j ON j.order_id=c.order_id WHERE c.status='used'
@@ -104,6 +109,37 @@ def check(conn, db):
         "orders": conn.execute("SELECT count(*) FROM jobs").fetchone()[0],
         "cards": conn.execute("SELECT count(*) FROM cards").fetchone()[0],
     }
+
+
+def check_business(conn):
+    # Old snapshots without these tables are upgraded in isolation during restore.
+    if conn.execute("""
+        SELECT 1 FROM sale_facts f LEFT JOIN jobs j USING(order_id)
+        WHERE j.order_id IS NULL OR j.mode NOT IN ('fixed','card') OR f.unit_cost<0
+           OR (f.sent_at IS NOT NULL AND j.status NOT IN ('sent','confirmed'))
+        UNION ALL
+        SELECT 1 FROM jobs j LEFT JOIN sale_facts f USING(order_id)
+        WHERE j.status='sent' AND j.mode IN ('fixed','card') AND f.sent_at IS NULL
+        UNION ALL SELECT 1 FROM product_costs WHERE cents<0 LIMIT 1
+    """).fetchone():
+        raise ValueError("销售记录异常")
+    if conn.execute("""
+        SELECT 1 FROM service_cases c LEFT JOIN jobs j USING(order_id)
+        LEFT JOIN case_entries e ON e.order_id=c.order_id AND e.version=c.version
+        WHERE j.order_id IS NULL OR j.mode='reply' OR e.id IS NULL
+           OR c.state NOT IN ('open','working','resolved')
+           OR j.status IN ('queued','empty','unmapped')
+           OR c.refund_cents<>e.refund_cents
+           OR c.refund_cents>coalesce(j.paid_cents,0)
+           OR (c.refund_cents>0 AND coalesce(j.unit_cents*j.quantity,0)<>j.paid_cents)
+        UNION ALL
+        SELECT 1 FROM case_entries e LEFT JOIN service_cases c USING(order_id)
+        GROUP BY e.order_id
+        HAVING c.order_id IS NULL OR min(e.version)<>1 OR max(e.version)<>c.version
+            OR count(*)<>c.version OR max(e.refund_cents)<>c.refund_cents
+        LIMIT 1
+    """).fetchone():
+        raise ValueError("售后版本或退款金额异常")
 
 
 def context(db):

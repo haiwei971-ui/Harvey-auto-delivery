@@ -1296,6 +1296,20 @@ textarea,
     border: 0;
     padding: 5px 0;
   }
+  /* Keep the decision and action visible before secondary metadata. */
+  tbody#orders tr {
+    display: flex;
+    flex-direction: column;
+  }
+  tbody#orders td:nth-child(6) {
+    order: -3;
+  }
+  tbody#orders td:nth-child(2) {
+    order: -2;
+  }
+  tbody#orders td:nth-child(7) {
+    order: -1;
+  }
   tbody td:before {
     content: attr(data-label);
     color: var(--muted);
@@ -1445,5 +1459,375 @@ textarea,
   }
   .panel {
     padding: 13px;
+  }
+}
+
+/* Operating reports, field checks and local after-sales decisions. */
+#careBanner,
+#healthWarnings {
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: #fff0d7;
+  color: #844609;
+}
+#careBanner button {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 4px;
+}
+select.inlineSelect {
+  margin: 0;
+  width: auto;
+  max-width: 100%;
+  font-size: 14px;
+}
+#figures strong {
+  font-size: clamp(19px, 2vw, 29px);
+  overflow-wrap: anywhere;
+}
+#caseList,
+#caseCurrent,
+.sample {
+  overflow-wrap: anywhere;
+}
+#caseEntries {
+  max-height: 38vh;
+  overflow: auto;
+}
+#caseEntries .row small {
+  font-size: 12px;
+}
+#caseBox > summary {
+  font-size: 15px;
+}
+#dayPicker {
+  accent-color: var(--green);
+  padding-inline: 0;
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+.plot {
+  height: 170px;
+  display: grid;
+  place-items: center;
+  position: relative;
+  margin: 18px 0 8px;
+  background: #f7faf9;
+  border-radius: 8px;
+}
+.plot svg {
+  height: 100%;
+  width: 100%;
+  position: absolute;
+  inset: 0;
+}
+#trend svg {
+  cursor: pointer;
+}
+#rssPlot {
+  height: 95px;
+}
+#verdict .row {
+  padding: 8px 0;
+}
+#resources {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+#resources strong {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#caseList .row > .actions {
+  flex-shrink: 0;
+}
+#care .panel p {
+  max-width: 75ch;
+}
+#rankings tr td:first-child {
+  white-space: normal;
+  max-width: 280px;
+}
+#rankings td {
+  font-variant-numeric: tabular-nums;
+}
+#accept {
+  margin-top: 16px;
+}
+#accept .pair label {
+  margin-block: 5px;
+}
+@media (max-width: 1040px) {
+  nav {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+  nav button[data-short] {
+    font-size: 0;
+    line-height: 0;
+    gap: 2px;
+  }
+  nav button[data-short]:after {
+    content: attr(data-short);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+}
+@media (max-width: 760px) {
+  #rankings tr td:first-child {
+    max-width: none;
+  }
+  #figures strong {
+    font-size: 20px;
+  }
+  #caseList .row > .actions {
+    max-width: 38%;
+  }
+  #resources {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #dayPicker {
+    min-height: 44px;
+  }
+  #dayDetail {
+    font-size: 13px;
+  }
+}
+
+/* Seller actions and the mobile secondary navigation. */
+#navMore {
+  display: none;
+}
+nav button[data-short="回复不可用"]::after {
+  color: #986126;
+  font-size: 11px;
+  letter-spacing: -0.3px;
+}
+.healthAlert,
+#pendingOutside {
+  background: #fff7e9;
+  border: 1px solid #efd7a9;
+  color: #774014;
+  border-radius: 15px;
+  padding: 16px 20px;
+  font-size: 14px;
+}
+#pendingOutside summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+#pendingOutside p {
+  color: #81552f;
+}
+#pendingOutside .row {
+  border-color: #ecdcc2;
+}
+.batchBar,
+.groupTop,
+.ruleTags,
+.ruleActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.batchBar,
+.groupTop {
+  justify-content: space-between;
+}
+.batchBar {
+  padding-block: 14px;
+}
+.batchBar .check {
+  margin: 0;
+}
+.groupTop {
+  padding: 9px 12px;
+  background: #eff5f3;
+  color: #44665f;
+  letter-spacing: 0.01em;
+  font-size: 12px;
+  font-weight: 640;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.ruleLine {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 6px;
+  padding: 15px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.ruleLine:last-child {
+  border-bottom: none;
+}
+.rulePick {
+  align-self: stretch;
+  justify-content: flex-start;
+  margin: 0;
+  cursor: pointer;
+  display: block;
+}
+.rulePick input {
+  margin: 4px 0;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--green);
+}
+.ruleBody {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.ruleTags {
+  margin: 6px 0;
+}
+.ruleActions {
+  grid-column: 2;
+  margin-top: 4px;
+}
+.ruleActions button {
+  font-size: 13px;
+  padding: 6px 11px;
+}
+.ruleActions button:first-child {
+  color: var(--green);
+  background: #f0f9f5;
+}
+#batchSelection {
+  max-height: 22vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#ruleBatch {
+  width: min(500px, 94vw);
+}
+#ruleBatch button.primary {
+  margin-top: 12px;
+}
+#productList {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+#product {
+  scroll-margin-top: 16px;
+}
+#poolSummary {
+  text-align: right;
+}
+#ordersTitle:focus {
+  outline: none;
+}
+#resourceText {
+  flex: 1;
+}
+#orders td:nth-child(6) {
+  white-space: normal;
+}
+#refundHint {
+  margin-top: 8px;
+}
+@media (max-width: 600px) {
+  nav#mainNav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+  }
+  nav#mainNav button {
+    min-height: 52px;
+    min-width: 44px;
+  }
+  nav#mainNav #navMore {
+    display: flex;
+    grid-area: 1/5;
+    font-size: 12px;
+    line-height: 1.5;
+    gap: 2px;
+  }
+  #mainNav:not(.expanded) button[data-view]:nth-child(n + 5) {
+    display: none;
+  }
+  #mainNav.expanded {
+    padding-top: 10px;
+    box-shadow: 0 -12px 30px #12251917;
+  }
+  #mainNav.expanded button[data-view] {
+    grid-row: 2;
+  }
+  #mainNav.expanded button[data-view]:nth-child(n + 5) {
+    grid-row: 1;
+    background: #f2f7f6;
+  }
+  #mainNav.expanded button[data-view]:nth-child(n + 5).active {
+    background: #ceeede;
+  }
+  #mainNav.expanded #navMore {
+    grid-area: 2/5;
+  }
+  .healthAlert,
+  #pendingOutside {
+    padding: 13px;
+    font-size: 13px;
+  }
+  #ruleBatch .bar,
+  .ruleActions {
+    gap: 7px;
+  }
+  .ruleActions button {
+    min-height: 42px;
+    padding: 8px 12px;
+  }
+  #catalogCount,
+  #poolSummary {
+    font-size: 12px;
+  }
+  #productList {
+    max-height: 54dvh;
+  }
+  .groupTop {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  #orders tr {
+    padding-top: 6px;
+  }
+  #orders tr td {
+    padding-block: 4px;
+  }
+  #orders tr td:nth-child(6) {
+    padding-top: 8px;
+  }
+  #orders tr td:nth-child(2) {
+    font-weight: 600;
+  }
+  #orders tr td:nth-child(7) button {
+    min-width: 80px;
+  }
+  dialog .bar:first-child {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #fff;
+    padding-block: 6px;
+  }
+  #ruleBatch form button.primary,
+  #decision button.primary {
+    min-height: 46px;
+    width: 100%;
+  }
+  #rankings td:first-child {
+    font-weight: 700;
+  }
+  #outsideRows {
+    max-height: 40dvh;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
   }
 }

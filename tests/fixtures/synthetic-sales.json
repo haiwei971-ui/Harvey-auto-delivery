@@ -1,0 +1,66 @@
+[
+  {
+    "expect": {
+      "tail": "0001",
+      "item_id": "900001",
+      "quantity": 2,
+      "total": "17.00",
+      "fee_unit": "fen",
+      "phase": "waiting",
+      "sku_id": "9901"
+    },
+    "page": {
+      "items": [
+        {
+          "auctionId": "900001",
+          "buyerId": "600001",
+          "sellerId": "800001",
+          "buyAmount": "2",
+          "createTime": "2025-01-11 15:22:41",
+          "bizOrderId": "7000001",
+          "orderStatus": 2,
+          "orderStatusMsg": "等待卖家发货",
+          "totalFee": 1700,
+          "currency": "CNY",
+          "fastRefund": false,
+          "skuInfo": {
+            "skuId": "9901"
+          }
+        }
+      ],
+      "nextPage": false
+    }
+  },
+  {
+    "expect": {
+      "tail": "0002",
+      "item_id": "900001",
+      "quantity": 1,
+      "total": "8.50",
+      "fee_unit": "yuan",
+      "phase": "refund_reported",
+      "sku_id": "9902"
+    },
+    "page": {
+      "items": [
+        {
+          "auctionId": "900001",
+          "buyerId": "600002",
+          "sellerId": "800002",
+          "buyAmount": 1,
+          "createTime": "2025-01-11 15:22:41",
+          "bizOrderId": "7000002",
+          "orderStatus": "6",
+          "orderStatusMsg": "退款成功",
+          "totalFee": "8.50",
+          "currency": "CNY",
+          "fastRefund": false,
+          "itemInfo": {
+            "sku_id": "9902"
+          }
+        }
+      ],
+      "nextPage": false
+    }
+  }
+]
