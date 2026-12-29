@@ -48,49 +48,75 @@ REASONS = {
 }
 
 
-def sku(row):
-    """Return the one explicit SKU id, empty for no variation, None if ambiguous."""
-    identities = set()
-    has_spec = False
-    for name in (
-        "items",
-        "orderItems",
-        "subOrders",
-        "subOrderList",
-        "itemList",
-        "skuList",
-    ):
-        if row.get(name) not in (None, [], {}, ""):
-            return None
-    for part in (
-        row,
-        row.get("itemInfo"),
-        row.get("auctionInfo"),
-        row.get("attributes"),
-        row.get("attrs"),
-    ):
-        if part is None:
+# Restrict traversal to documented trade containers. Arbitrary metadata and
+# free text never become evidence. Check *every* alias, including collisions.
+_CONTAINERS = {"iteminfo", "auctioninfo", "attributes", "attrs", "skuinfo", "sku"}
+_MULTI = {
+    "items",
+    "orderitems",
+    "suborders",
+    "suborderlist",
+    "itemlist",
+    "skulist",
+    "skuids",
+}
+_PAYMENTS = {"actualpay", "actualpayfee", "payment", "paidamount", "payfee", "totalfee"}
+_FALSE = {"0", "false", "no"}
+
+
+def evidence_parts(row, depth=0):
+    """Walk only known trade containers. Invalid child shapes fail closed."""
+    if depth > 4 or not isinstance(row, dict):
+        yield None
+        return
+    yield row
+    for name, value in row.items():
+        key = name.replace("_", "").lower()
+        if key not in _CONTAINERS or value is None:
             continue
-        if not isinstance(part, dict):
-            return None
-        if (
-            str(part.get("priceType", "")).upper() == "BARGAIN"
-            or str(part.get("idleTradeType", "")).upper() == "BARGAIN"
-        ):
-            return None
-        for name, v in part.items():
-            k = name.replace("_", "").lower()
-            if v in (None, "", [], {}):
+        if key in {"sku", "skuinfo"} and value in ("", [], {}):
+            continue
+        yield from evidence_parts(value, depth + 1)
+
+
+def trade_fields(row):
+    for part in evidence_parts(row):
+        if part is None:
+            raise ValueError("商品结构不明确")
+        for name, value in part.items():
+            yield name.replace("_", "").lower(), value
+
+
+def sku(row):
+    """Return an explicit SKU, empty for no variation, None on conflict."""
+    identities = set()
+    has_spec = denies_spec = False
+    try:
+        for key, value in trade_fields(row):
+            if value in (None, "", [], {}):
                 continue
-            if k in ("isbargain", "issku", "ismultisku", "skuid") and str(
-                v
-            ).strip().lower() in ("0", "false", "no"):
-                continue
-            if k == "isbargain":
+            if key in ("sku", "skuinfo") and not isinstance(value, dict):
                 return None
-            if k == "skuid":
-                identities.add(str(v))
-            elif k.startswith(
+            if key in _MULTI:
+                return None
+            if (
+                key in ("pricetype", "idletradetype")
+                and str(value).strip().upper() == "BARGAIN"
+            ):
+                return None
+            if key in ("isbargain", "issku", "ismultisku", "skuid"):
+                if str(value).strip().lower() in _FALSE:
+                    # A single SKU can legitimately have isMultiSku=false.
+                    denies_spec |= key in ("issku", "skuid")
+                    continue
+                if key == "isbargain":
+                    return None
+                if key == "skuid":
+                    if not re.fullmatch(r"[1-9][0-9]{0,39}", str(value)):
+                        return None
+                    identities.add(str(value))
+                    continue
+            if key.startswith(
                 (
                     "sku",
                     "spec",
@@ -103,85 +129,35 @@ def sku(row):
                 )
             ):
                 has_spec = True
-                if k in ("skuinfo", "sku") and not isinstance(v, dict):
-                    return None
-                if k in ("skuinfo", "sku") and isinstance(v, dict):
-                    if any(
-                        v.get(key)
-                        for key in ("skuList", "skuIds", "subOrders", "items")
-                    ):
-                        return None
-                    identities.update(
-                        str(v[key]) for key in ("skuId", "sku_id") if key in v
-                    )
-                if k in ("skulist", "skuids"):
-                    return None
+    except ValueError:
+        return None
     if not identities:
         return None if has_spec else ""
-    if len(identities) != 1:
-        return None
-    result = identities.pop()
-    return result if re.fullmatch(r"[1-9][0-9]{0,39}", result) else None
-
-
-def evidence_parts(row):
-    """Check the same optional containers for refund, amount and quantity conflicts."""
-    yield row
-    for name in ("itemInfo", "auctionInfo", "attributes", "attrs", "skuInfo", "sku"):
-        value = row.get(name)
-        if value is None or (name == "sku" and value in ({}, [], "")):
-            continue
-        yield value
-        if isinstance(value, dict):
-            for nested in ("skuInfo", "sku"):
-                child = value.get(nested)
-                if child not in (None, {}, [], ""):
-                    yield child
+    return identities.pop() if len(identities) == 1 and not denies_spec else None
 
 
 def line_error(row):
-    """Reject contradictory independent evidence even on final shipped reads."""
+    """Compare independent evidence on first read and on final verification."""
     qty = str(row.get("buyAmount"))
     try:
         total = cents(row.get("totalFee"))
+        for key, value in trade_fields(row):
+            if key in ("buyamount", "quantity", "buynum", "qty") and str(value) != qty:
+                return "商品或数量信息冲突"
+            if key in ("itemid", "auctionid") and str(value) != str(
+                row.get("auctionId")
+            ):
+                return "商品或数量信息冲突"
+            if key in ("currency", "currencycode") and str(value).upper() not in (
+                "CNY",
+                "RMB",
+                "156",
+            ):
+                return "非人民币订单"
+            if key in _PAYMENTS and cents(value) != total:
+                return "订单金额字段冲突"
     except ValueError:
-        return "金额异常或缺失"
-    for part in evidence_parts(row):
-        if part is None:
-            continue
-        if not isinstance(part, dict):
-            return "商品结构不明确"
-        if any(
-            str(part[key]) != qty
-            for key in ("buyAmount", "quantity", "buyNum")
-            if key in part
-        ) or any(
-            str(part[key]) != str(row.get("auctionId"))
-            for key in ("itemId", "auctionId")
-            if key in part
-        ):
-            return "商品或数量信息冲突"
-        if any(
-            str(part[k]).upper() not in ("CNY", "RMB", "156")
-            for k in ("currency", "currencyCode")
-            if k in part
-        ):
-            return "非人民币订单"
-        for name in (
-            "actualPay",
-            "actualPayFee",
-            "payment",
-            "paidAmount",
-            "payFee",
-            "totalFee",
-        ):
-            if name not in part:
-                continue
-            try:
-                if cents(part[name]) != total:
-                    return "订单金额字段冲突"
-            except ValueError:
-                return "金额异常或缺失"
+        return "金额异常或结构不明确"
     return ""
 
 
