@@ -51,7 +51,9 @@ const view = (id) =>
   assert.equal(d.querySelector("input[name=token]").value, "");
   if (process.argv[3] === "mock") {
     assert.equal($("stock").textContent, "5");
-    $("simulate").click();
+    assert(!$("setupGuide").hidden);
+    assert($("guideHint").textContent.includes("5 张变为 4 张"));
+    $("guideAction").click();
     assert($("modal").open);
     assert.equal(d.querySelector("#event select").value, "demo-card");
     let t = Date.now();
@@ -61,6 +63,7 @@ const view = (id) =>
     console.log("UI accepted", $("orders").textContent);
     await until(() => $("orders").textContent.includes("已发送"), 13000);
     assert.equal($("stock").textContent, "4");
+    assert($("setupGuide").hidden);
     assert($("alerts").textContent.includes("库存不足"));
     console.log(
       "UI completed",
@@ -183,6 +186,7 @@ const view = (id) =>
   } else {
     assert.equal($("stock").textContent, "0");
     assert($("simulate").hidden);
+    assert.equal($("guideTitle").textContent, "核对账号状态");
     assert.equal($("replyNavLabel").textContent, "回复不可用");
     view("settings");
     await until(() => !$("webInfo").hidden);
@@ -196,6 +200,7 @@ const view = (id) =>
     assert($("webScan").textContent.includes("另有 1 笔状态待核对"));
     assert($("banner").textContent.includes("不自动处理"));
     assert.equal(cf.value, "");
+    assert.equal($("guideTitle").textContent, "设置商品规则");
     assert($("disarm").hidden);
     view("operations");
     await until(() => $("snapshot").textContent.includes("状态码 12"));
@@ -236,6 +241,7 @@ const view = (id) =>
     await until(() => !$("disarm").hidden);
     assert.equal($("webStatus").textContent, "自动发货中");
     assert(!$("stopNow").hidden);
+    assert($("setupGuide").hidden);
     $("stopNow").click();
     await until(() => $("webStatus").textContent === "只读监听");
     $("clear").click();
