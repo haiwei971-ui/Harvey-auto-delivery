@@ -13,15 +13,25 @@ from .xianyu_client import Temporary
 MAX_GAP = 900
 
 
-def temporary(exc):
-    # TLS verification and server policy responses require operator intervention.
+def tls_failure(exc):
+    """Separate a failed TLS session from a nonblocking socket waiting for I/O."""
     cause = exc
     seen = set()
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
-        if isinstance(cause, (ssl.SSLError, aiohttp.ClientSSLError)):
-            return False
+        # A deadline in AnyIO can leave SSLWantReadError in the context of
+        # CancelledError. Keep walking: a real verification failure still wins.
+        if isinstance(cause, (ssl.SSLError, aiohttp.ClientSSLError)) and not isinstance(
+            cause, (ssl.SSLWantReadError, ssl.SSLWantWriteError)
+        ):
+            return True
         cause = cause.__cause__ or cause.__context__
+    return False
+
+
+def temporary(exc):
+    if tls_failure(exc):
+        return False
     if isinstance(exc, aiohttp.WSServerHandshakeError):
         return exc.status in (408, 500, 502, 503, 504)
     return isinstance(

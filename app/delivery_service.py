@@ -29,7 +29,7 @@ from .goofish_client import GoofishClient, Hold
 from .goofish_transport import WebError
 from .notifier import notify
 from .reconciliation import compare
-from .recovery import Connection, continuity, fresh, temporary
+from .recovery import Connection, continuity, fresh, temporary, tls_failure
 from .terms import REASONS, cents, terms_error
 from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
 
@@ -168,6 +168,8 @@ class DeliveryService:
     async def read_error(self, exc, fallback):
         if temporary(exc) and not self.db.config.mock:
             await self.interrupted()
+        elif tls_failure(exc):
+            await self.pause("TLS 连接或证书校验失败，请核对网络和系统时间")
         else:
             await self.pause(str(exc) if isinstance(exc, WebError) else fallback)
 

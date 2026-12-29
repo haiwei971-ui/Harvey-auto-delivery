@@ -15,6 +15,7 @@ from urllib.parse import unquote
 import aiohttp
 import httpx
 
+from .recovery import tls_failure
 from .xianyu_client import Offline, Temporary
 
 WEB = "https://www.goofish.com"
@@ -111,8 +112,18 @@ class MTop:
         except WebError as exc:
             outcome = str(exc)
             raise
-        except (Temporary, httpx.HTTPError):
-            outcome = "网络或上游暂时不可用"
+        except (Temporary, httpx.HTTPError, TimeoutError) as exc:
+            # Diagnostics are exportable. Never include exception text or URLs.
+            if tls_failure(exc):
+                outcome = "TLS 连接或证书校验失败"
+            elif isinstance(exc, httpx.ReadTimeout):
+                outcome = "读取超时"
+            elif isinstance(exc, httpx.ConnectTimeout):
+                outcome = "连接超时"
+            elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                outcome = "请求超时"
+            else:
+                outcome = "网络或上游暂时不可用"
             raise
         finally:
             self.trace.append(
