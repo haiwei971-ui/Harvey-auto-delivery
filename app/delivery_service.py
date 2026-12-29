@@ -7,8 +7,9 @@ import random
 import time
 from logging.handlers import RotatingFileHandler
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from . import backup_store
 from .database import (
     Account,
     AutoReplyRule,
@@ -18,6 +19,7 @@ from .database import (
     Notice,
     OrderLog,
     ProductRule,
+    RecoveryBlock,
     SyncState,
     WebBinding,
     record,
@@ -28,6 +30,7 @@ from .goofish_transport import WebError
 from .notifier import notify
 from .reconciliation import compare
 from .recovery import Connection, continuity, fresh, temporary
+from .terms import REASONS, cents, terms_error
 from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
 
 
@@ -89,12 +92,19 @@ class DeliveryService:
             (self.poll, 30 if self.web else 2),
             (self.step, 0.4),
             (self.push, 0.8),
+            (self.backup_tick, 3600),
         ]:
             if fn in (self.poll, self.reconnect) and self.db.config.mock:
                 continue
             self.tasks.append(
                 asyncio.create_task(self.loop(fn, interval), name=fn.__name__)
             )
+
+    async def backup_tick(self):
+        try:
+            await asyncio.to_thread(backup_store.create, self.db, "auto")
+        except BlockingIOError:
+            return
 
     async def stop(self):
         for task in self.tasks:
@@ -192,6 +202,14 @@ class DeliveryService:
                 if self.web:
                     self.web.last_scan = None
                     self.web.im_checked = None
+                    self.web.im_stage = "尚未检测"
+                    self.web.diagnostic = None
+                    self.web.preview = []
+                    self.web.scanned = self.web.pending = self.web.excluded = 0
+                    self.web.more = False
+                    if cookie is not None:
+                        self.web.api.trace.clear()
+                        self.web.seller = ""
                 if cookie is not None and (not self.web or not cookie):
                     async with self.db.write() as s:
                         (await s.get(Account, 1)).cookie = self.db.seal(cookie)
@@ -371,8 +389,23 @@ class DeliveryService:
     async def ingest(self, s, evt):
         key = evt.order_id if evt.kind == "paid" else "reply:" + evt.message_id
         old = await s.get(OrderLog, key)
+        if not old and await s.get(RecoveryBlock, ("order", key)):
+            return "duplicate"
         if old:
-            if (old.item_id, old.buyer_id) != (evt.item_id, evt.buyer_id):
+            changed = (old.item_id, old.buyer_id, old.sku_id, old.quantity) != (
+                evt.item_id,
+                evt.buyer_id,
+                evt.sku_id,
+                evt.quantity,
+            )
+            if old.fee_raw != evt.paid_amount:
+                try:
+                    changed = changed or cents(old.fee_raw, old.fee_unit) != cents(
+                        evt.paid_amount, old.fee_unit
+                    )
+                except ValueError:
+                    changed = True
+            if changed:
                 if old.status in {"queued", "unmapped", "empty"}:
                     old.status = "held"
                 # Do not turn repeated polls into a stream of identical alerts.
@@ -382,20 +415,36 @@ class DeliveryService:
                     .limit(1)
                 ):
                     record(s, "conflict", order=key, item=old.item_id)
-                    await note(s, "重复事件的商品或买家不一致，已拦截，请核对")
+                    await note(
+                        s, "重复事件的商品、数量、金额或买家不一致，已拦截，请核对"
+                    )
                 return "conflict"
             return "duplicate"
         account = await s.get(Account, 1)
         state = "queued"
+        product = None
+        paid = None
         if evt.kind == "paid":
-            product = await s.get(ProductRule, evt.item_id)
+            product = await s.get(ProductRule, (evt.item_id, evt.sku_id))
+            problem = terms_error(
+                product, evt.quantity, evt.paid_amount, real=not self.db.config.mock
+            )
             if product and product.enabled:
                 mode, body = product.mode, product.template
+                if evt.paid_amount:
+                    try:
+                        paid = cents(evt.paid_amount, product.fee_unit)
+                    except ValueError:
+                        problem = "amount"
+                if problem:
+                    state = "held"
+                    record(s, "terms." + problem, order=key, item=evt.item_id)
             else:
                 state, mode, body = "unmapped", "unmapped", ""
-                await note(s, f"新付款 · 商品 {evt.item_id} 无启用规则，请核对")
-            if state == "queued":
-                await note(s, f"收到付款 · 商品 {evt.item_id}")
+            if problem:
+                await note(s, f"新付款 · 商品 {evt.item_id} {REASONS[problem]}，请核对")
+            else:
+                await note(s, f"收到付款 · 商品 {evt.item_id} × {evt.quantity}")
         else:
             rules = (
                 await s.scalars(
@@ -426,6 +475,12 @@ class DeliveryService:
                 order_id=key,
                 item_id=evt.item_id,
                 buyer_id=evt.buyer_id,
+                sku_id=evt.sku_id,
+                quantity=evt.quantity,
+                fee_raw=evt.paid_amount,
+                paid_cents=paid,
+                unit_cents=product.unit_cents if product else None,
+                fee_unit=product.fee_unit if product else "yuan",
                 mode=mode,
                 body=body,
                 status=state,
@@ -449,9 +504,17 @@ class DeliveryService:
         return await s.scalar(
             query.where(
                 OrderLog.status == "empty",
-                select(CardKey.id)
-                .where(CardKey.item_id == OrderLog.item_id, CardKey.status == "unused")
-                .exists(),
+                select(func.count())
+                .select_from(CardKey)
+                .where(
+                    CardKey.item_id == OrderLog.item_id,
+                    CardKey.sku_id == OrderLog.sku_id,
+                    CardKey.status == "unused",
+                    CardKey.quarantine == 0,
+                )
+                .correlate(OrderLog)
+                .scalar_subquery()
+                >= OrderLog.quantity,
             )
             .order_by(OrderLog.created_at, OrderLog.order_id)
             .limit(1)
@@ -463,6 +526,15 @@ class DeliveryService:
             product
             and product.enabled
             and product.mode == job.mode
+            and product.unit_cents == job.unit_cents
+            and product.fee_unit == job.fee_unit
+            and not terms_error(
+                product, job.quantity, job.fee_raw, real=not db.config.mock
+            )
+            and (
+                job.unit_cents is None
+                or job.paid_cents == job.quantity * job.unit_cents
+            )
             and db.open(product.template) == db.open(job.body)
         )
 
@@ -485,50 +557,107 @@ class DeliveryService:
                     != (job.order_id, job.item_id, job.buyer_id)
                 ):
                     return
-                product = await s.get(ProductRule, job.item_id)
+                product = await s.get(ProductRule, (job.item_id, job.sku_id))
                 if not self.rule_matches(self.db, product, job):
                     job.status = "held"
                     record(s, "rule.changed", order=job.order_id, item=job.item_id)
                     await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
                     return
-            body = self.db.open(job.body)
-            if job.mode == "card":
-                card = await s.scalar(
-                    select(CardKey).where(CardKey.order_id == job.order_id)
+            if (
+                not self.web
+                and job.mode != "reply"
+                and (
+                    not self.db.config.mock
+                    or job.quantity > 1
+                    or job.sku_id
+                    or job.unit_cents is not None
                 )
-                if card is None:
-                    card = await s.scalar(
+            ):
+                rule = await s.get(ProductRule, (job.item_id, job.sku_id))
+                if not self.rule_matches(self.db, rule, job):
+                    job.status = "held"
+                    record(s, "rule.changed", order=job.order_id, item=job.item_id)
+                    await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
+                    return
+            body = (
+                self.db.open(job.body)
+                .replace("{qty}", str(job.quantity))
+                .replace("{sku}", job.sku_id)
+            )
+            if job.mode == "card":
+                bound = list(
+                    await s.scalars(
                         select(CardKey)
-                        .where(
-                            CardKey.item_id == job.item_id, CardKey.status == "unused"
-                        )
-                        .order_by(CardKey.id)
-                        .limit(1)
+                        .where(CardKey.order_id == job.order_id)
+                        .order_by(CardKey.slot)
                     )
-                    rule = await s.get(ProductRule, job.item_id)
-                    if card is None:
-                        job.status = "empty"
-                        await note(s, f"商品 {job.item_id} 已缺货，补货后自动继续")
-                        rule.low = True
+                )
+                if bound:
+                    if len(bound) != job.quantity or any(
+                        (c.slot, c.item_id, c.sku_id, c.buyer_id, c.status)
+                        != (i, job.item_id, job.sku_id, job.buyer_id, "used")
+                        for i, c in enumerate(bound, 1)
+                    ):
+                        job.status = "held"
+                        await note(s, f"商品 {job.item_id} 原卡密绑定不完整，停止发货")
                         return
-                    card.status, card.order_id, card.buyer_id, card.used_at = (
-                        "used",
-                        job.order_id,
-                        job.buyer_id,
-                        now,
+                else:
+                    bound = list(
+                        await s.scalars(
+                            select(CardKey)
+                            .where(
+                                CardKey.item_id == job.item_id,
+                                CardKey.sku_id == job.sku_id,
+                                CardKey.status == "unused",
+                                CardKey.quarantine == 0,
+                            )
+                            .order_by(CardKey.id)
+                            .limit(job.quantity)
+                        )
                     )
-                    record(s, "card.bound", order=job.order_id, item=job.item_id)
-                    await s.flush()
-                    left = await stock(s, job.item_id)
-                    if left < rule.threshold and not rule.low:
-                        rule.low = True
+                    rule = await s.get(ProductRule, (job.item_id, job.sku_id))
+                    if len(bound) < job.quantity:
+                        job.status = "empty"
                         await note(
                             s,
-                            f"库存不足 · 商品 {job.item_id} 剩 {left} 张，阈值 {rule.threshold}",
+                            f"商品 {job.item_id} 需 {job.quantity} 张，库存不足，未扣卡",
                         )
-                if card.buyer_id != job.buyer_id or card.item_id != job.item_id:
-                    raise ValueError("卡密绑定异常")
-                body = body.replace("{card}", self.db.open(card.secret))
+                        rule.low = True
+                        return
+                payload = body.replace(
+                    "{card}", "\n".join(self.db.open(c.secret) for c in bound)
+                )
+                if len(payload) > 4000:
+                    job.status = "held"
+                    record(s, "terms.length", order=job.order_id, item=job.item_id)
+                    await note(s, f"商品 {job.item_id} 交付内容过长，已停止")
+                    return
+                body = payload
+                if bound[0].status == "unused":
+                    for i, card in enumerate(bound, 1):
+                        (
+                            card.status,
+                            card.order_id,
+                            card.buyer_id,
+                            card.used_at,
+                            card.slot,
+                        ) = "used", job.order_id, job.buyer_id, now, i
+                    record(
+                        s,
+                        "card.bound",
+                        order=job.order_id,
+                        item=job.item_id,
+                        count=len(bound),
+                    )
+                    await s.flush()
+                    left = await stock(s, job.item_id, job.sku_id)
+                    if left < rule.threshold and not rule.low:
+                        rule.low = True
+                        label = job.item_id + (" / " + job.sku_id if job.sku_id else "")
+                        await note(
+                            s,
+                            f"库存不足 · 商品 {label} 剩 {left} 张，阈值 {rule.threshold}",
+                        )
             job.status = "sending"
             job.attempts += 1
             a.last_attempt = time.time()
@@ -548,7 +677,7 @@ class DeliveryService:
             if job:
                 last_ok = (await s.get(SyncState, 1)).last_ok
                 matches = self.rule_matches(
-                    self.db, await s.get(ProductRule, job.item_id), job
+                    self.db, await s.get(ProductRule, (job.item_id, job.sku_id)), job
                 )
         if not job:
             return
@@ -559,9 +688,7 @@ class DeliveryService:
             await self.hold_before_send(job, "rule.changed")
             return
         try:
-            await asyncio.wait_for(
-                self.web.verify(job.order_id, job.item_id, job.buyer_id), 30
-            )
+            await asyncio.wait_for(self.web.verify(job), 30)
         except Hold:
             async with self.db.write() as s:
                 row = await s.get(OrderLog, job.order_id)
@@ -600,11 +727,17 @@ class DeliveryService:
             # A stock-out must not open a chat. The check and transition are atomic.
             if job.mode == "card":
                 async with self.db.write() as s:
-                    if not await stock(s, job.item_id):
+                    if await stock(s, job.item_id, job.sku_id) < job.quantity:
                         row = await s.get(OrderLog, job.order_id)
                         if row.status in {"queued", "empty"}:
                             row.status = "empty"
-                            await note(s, f"商品 {job.item_id} 已缺货，补货后自动继续")
+                            label = job.item_id + (
+                                " / " + job.sku_id if job.sku_id else ""
+                            )
+                            await note(
+                                s,
+                                f"商品 {label} 需 {job.quantity} 张，库存不足，补货后自动继续",
+                            )
                         return
             if self.web.stopping.is_set():
                 return

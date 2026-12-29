@@ -11,11 +11,19 @@ from .config import Config
 Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,96}$")]
 
 
+Sku = Annotated[str, Field(pattern=r"^(?:[A-Za-z0-9_-]{1,64})?$")]
+
+
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     kind: Literal["paid", "message"]
     item_id: Identifier
     buyer_id: Identifier
+    sku_id: Sku = ""
+    quantity: int = Field(default=1, ge=1, le=10, strict=True)
+    paid_amount: str = Field(
+        default="", max_length=20, pattern=r"^(?:[0-9]+(?:\.[0-9]{1,2})?)?$"
+    )
     order_id: Identifier | None = None
     message_id: Identifier | None = None
     text: str = Field(default="", max_length=4000)
@@ -25,7 +33,12 @@ class Event(BaseModel):
         if self.kind == "paid" and (not self.order_id or self.message_id or self.text):
             raise ValueError("付款事件需要订单号")
         if self.kind == "message" and (
-            not self.message_id or self.order_id or not self.text.strip()
+            not self.message_id
+            or self.order_id
+            or not self.text.strip()
+            or self.quantity != 1
+            or self.sku_id
+            or self.paid_amount
         ):
             raise ValueError("消息事件需要消息号和内容")
         return self

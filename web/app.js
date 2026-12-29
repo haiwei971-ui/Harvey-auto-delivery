@@ -23,7 +23,7 @@ const fmt = (t) =>
     : "—";
 const modes = {
   fixed: "固定内容",
-  card: "一单一码",
+  card: "一件一码",
   reply: "自动回复",
   unmapped: "待绑定",
 };
@@ -44,6 +44,8 @@ const statuses = {
   failed: "推送失败",
   duplicate: "重复事件，已忽略",
   conflict: "事件信息冲突，已拦截",
+  blocked: "已发禁用",
+  quarantine: "已隔离",
   used: "已绑定",
   unused: "未使用",
 };
@@ -141,9 +143,16 @@ function status(key) {
     statuses[key] || key,
     ["sent", "confirmed", "unused"].includes(key)
       ? "good"
-      : ["review", "empty", "failed", "unmapped", "im_only", "held"].includes(
-            key,
-          )
+      : [
+            "blocked",
+            "quarantine",
+            "review",
+            "empty",
+            "failed",
+            "unmapped",
+            "im_only",
+            "held",
+          ].includes(key)
         ? "warn"
         : "",
   );
@@ -167,22 +176,30 @@ function table(id, rows, empty) {
     tr.append(td);
     body.append(tr);
   }
+  const heads = body.closest("table").querySelectorAll("th");
   for (const cells of rows) {
     const tr = node("tr");
     for (const cell of cells) {
       const td = node("td");
+      td.dataset.label = heads[tr.children.length].textContent;
       td.append(cell ?? "—");
       tr.append(td);
     }
     body.append(tr);
   }
 }
+const ref = (p) => p.item_id + (p.sku_id ? ":" + p.sku_id : "");
+const parts = (key) => {
+  const [item_id, sku_id = ""] = key.split(":");
+  return { item_id, sku_id };
+};
+const itemLabel = (p) => p.item_id + (p.sku_id ? " / " + p.sku_id : "");
 function options(select, products) {
   const selected = select.value;
   select.replaceChildren(
-    ...products.map((p) => new Option(p.title + " · " + p.item_id, p.item_id)),
+    ...products.map((p) => new Option(p.title + " · " + itemLabel(p), ref(p))),
   );
-  if (products.some((p) => p.item_id === selected)) select.value = selected;
+  if (products.some((p) => ref(p) === selected)) select.value = selected;
 }
 function dashboard() {
   const d = state;
@@ -194,8 +211,16 @@ function dashboard() {
         ? "LIVE · 网页直连（实验）"
         : "LIVE · 授权网关",
   );
-  for (const id of ["simulate", "tryReply", "offline"]) show(id, d.mock);
+  for (const id of ["simulate", "tryReply", "offline"])
+    show(id, d.mock && (id !== "simulate" || view === "home"));
   const c = d.connection;
+  text("lastUpdate", "更新于 " + fmt(Date.now() / 1000).slice(-8));
+  text("sideStatus", d.online ? "服务在线" : "任务已暂停");
+  $("console").classList.toggle("paused", !d.online);
+  $("banner").classList.toggle("info", d.online && !d.web?.enabled);
+  if (d.mock && !value("product", "fee_unit"))
+    field("product", "fee_unit").value = "yuan";
+
   text("online", d.online ? "在线" : c.retry_at ? "重连中" : "已暂停");
   show("syncBox", !!d.web);
   const unhealthy = d.workers.filter((w) => !w.healthy);
@@ -212,6 +237,7 @@ function dashboard() {
                 poll: "订单",
                 probe: "心跳",
                 reconnect: "重连",
+                backup_tick: "备份",
                 push: "通知",
               })[x.name] || x.name,
           )
@@ -252,7 +278,7 @@ function dashboard() {
   $("activity").replaceChildren(...d.activity.map(historyRow));
   if (!d.activity.length) text("activity", "暂无操作记录");
   if (d.web) renderWeb();
-  show("banner", !d.online || d.mock || d.web);
+  show("banner", !d.online || (d.mock && view === "home") || d.web);
   text(
     "banner",
     !d.online
@@ -275,7 +301,7 @@ function dashboard() {
           d.web.waiting +
           " 笔" +
           (d.web.more ? " · 仅覆盖近期订单，较早的订单请另行核对。" : "")
-        : "模拟环境 · 不连接闲鱼。点击“模拟新订单”即可体验一单一码，请勿录入真实凭据。",
+        : "模拟环境仅消耗演示库存，不连接闲鱼。请勿录入真实凭据。",
   );
   $("stockList").replaceChildren(
     ...pools
@@ -283,9 +309,9 @@ function dashboard() {
       .map((p) =>
         row(
           p.title,
-          p.item_id + " · 阈值 " + p.threshold,
+          itemLabel(p) + " · 阈值 " + p.threshold,
           tag(p.stock + " 张", p.stock < p.threshold ? "warn" : "good"),
-          button("补货", () => goCards(p.item_id)),
+          button("补货", () => goCards(ref(p))),
         ),
       ),
   );
@@ -295,6 +321,7 @@ function dashboard() {
       row(n.message, fmt(n.created_at), status(n.status)),
     ),
   );
+  $("alerts").classList.toggle("empty", !d.notices.length);
   if (!d.notices.length) text("alerts", "暂无通知");
 }
 bind("batchCheck", async () => {
@@ -371,6 +398,14 @@ const actionNames = {
   "manual.confirm": "人工核对归档",
   "manual.bind": "人工绑定规则",
   "preflight.failed": "会话或二次验单失败",
+  "terms.mismatch": "实付金额与预期不符",
+  "terms.amount": "金额缺失或单位不符",
+  "terms.price": "单价缺失",
+  "terms.quantity": "超出数量限制",
+  "terms.length": "交付内容过长",
+  "check.terms": "规格、数量或金额已变化",
+  "backup.restored": "已恢复快照并隔离库存",
+  "backup.released": "人工核对后解隔离",
   "card.bound": "卡密已绑定",
   conflict: "订单的商品或买家信息冲突",
   "order.mismatch": "订单状态或身份不符",
@@ -408,14 +443,25 @@ async function detail(orderId) {
   $("identity").replaceChildren(
     row(
       j.order_id,
-      "商品 " + j.item_id + " · 买家 " + j.buyer_id,
+      "商品 " + itemLabel(j) + " · 买家 " + j.buyer_id,
       status(j.status),
     ),
     row(
-      modes[j.mode] + (j.card_id ? " · 卡密 #" + j.card_id : ""),
+      modes[j.mode] +
+        (j.card_ids.length ? " · 卡密 #" + j.card_ids.join("、#") : ""),
       "收单 " + fmt(j.created_at) + " · 已尝试 " + j.attempts + " 次",
     ),
   );
+  if (j.mode !== "reply")
+    $("identity").append(
+      row(
+        "购买 " + j.quantity + " 件",
+        "实付 " +
+          (j.paid_total ? "¥" + j.paid_total : "未核实") +
+          " · 应付 " +
+          (j.expected_total ? "¥" + j.expected_total : "未定价"),
+      ),
+    );
   const flagged = j.check?.attention;
   text(
     "guide",
@@ -448,7 +494,7 @@ async function detail(orderId) {
     actions.append(
       button("前往补货", () => {
         box.close();
-        return goCards(j.item_id);
+        return goCards(ref(j));
       }),
     );
   if (
@@ -534,8 +580,8 @@ async function jobs(snapshot = null) {
       return [
         fmt(j.created_at),
         j.order_id,
-        j.item_id,
-        modes[j.mode],
+        itemLabel(j),
+        modes[j.mode] + (j.mode === "reply" ? "" : " × " + j.quantity),
         String(j.attempts),
         j.check ? tag(j.check.label, "warn") : badge,
         button("详情", () => detail(j.order_id)),
@@ -564,6 +610,7 @@ async function refresh(full = false) {
     }
     if (view === "replies") await replies();
     if (view === "settings") settings();
+    if (view === "operations") await operations();
   }
 }
 form("auth", async () => {
@@ -613,12 +660,19 @@ function verifyAdmin(reason) {
 bind("refresh", () => refresh(true));
 async function navigate(target) {
   view = target;
+  show("toast", false);
+  document.documentElement.scrollTop = 0;
+  if (target !== "operations") clearSample();
+
   document
     .querySelectorAll("section")
     .forEach((s) => (s.hidden = s.id !== view));
   document.querySelectorAll("nav button").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view);
-    if (b.dataset.view === view) text("heading", b.textContent);
+    if (b.dataset.view === view) {
+      text("heading", b.textContent.trim());
+      b.setAttribute("aria-current", "page");
+    } else b.removeAttribute("aria-current");
   });
   await refresh(true);
 }
@@ -682,6 +736,23 @@ for (const [id, step] of [
     }
   });
 }
+function suggestTotal() {
+  const p = state.products.find((x) => ref(x) === value("event", "item_id"));
+  const qty = Number(value("event", "quantity"));
+  const total = p?.unit_price ? Number(p.unit_price.replace(".", "")) * qty : 0;
+  field("event", "paid_amount").value =
+    total && Number.isSafeInteger(total)
+      ? p.fee_unit === "fen"
+        ? String(total)
+        : (total / 100).toFixed(2)
+      : "";
+  text(
+    "amountUnit",
+    p?.fee_unit === "fen" ? "平台实付（分）" : "平台实付（元）",
+  );
+}
+field("event", "item_id").addEventListener("change", suggestTotal);
+field("event", "quantity").addEventListener("input", suggestTotal);
 function simulate(type) {
   kind = type;
   $("event").reset();
@@ -697,6 +768,8 @@ function simulate(type) {
     Math.floor(Math.random() * 1000);
   text("eventTitle", type === "paid" ? "模拟新订单" : "模拟买家消息");
   show("messageLine", type !== "paid");
+  show("amountLine", type === "paid");
+  suggestTotal();
   $("modal").showModal();
 }
 bind("simulate", () => simulate("paid"));
@@ -708,10 +781,15 @@ form("event", async () => {
   const { reference, item_id, buyer_id, text } = data("event");
   const payload = {
     kind,
-    item_id,
+    item_id: parts(item_id).item_id,
     buyer_id,
     ...(kind === "paid"
-      ? { order_id: reference }
+      ? {
+          order_id: reference,
+          sku_id: parts(item_id).sku_id,
+          quantity: Number(value("event", "quantity")),
+          paid_amount: value("event", "paid_amount"),
+        }
       : { message_id: reference, text }),
   };
   const { result } = await api("mock/event", "POST", payload);
@@ -739,7 +817,36 @@ function risk() {
         ? "卡密模板须包含一个 {card}"
         : "固定内容不能包含 {card}",
   );
-  text("preview", raw.replaceAll("{card}", "DEMO-1234") || "请填写发货模板");
+  const limit = field("product", "max_qty");
+  limit.readOnly = !card;
+  if (!card) limit.value = "1";
+  const qty = Math.max(1, Math.min(10, Math.floor(Number(limit.value) || 1)));
+  const price = value("product", "unit_price");
+  const validPrice =
+    /^(0|[1-9][0-9]{0,10})([.][0-9]{1,2})?$/.test(price) && Number(price) > 0;
+  const total = validPrice ? Math.round(Number(price) * 100) * qty : 0;
+  const unit = value("product", "fee_unit");
+  text(
+    "calcHint",
+    total && unit
+      ? "购买 " +
+          qty +
+          " 件，应付 ¥" +
+          (total / 100).toFixed(2) +
+          " · totalFee 应为 " +
+          (unit === "fen" ? total + " 分" : (total / 100).toFixed(2) + " 元")
+      : "按实付总额精确核验。直连、网关、有规格或多件商品均需填写正数单价。",
+  );
+  text(
+    "preview",
+    raw
+      .replaceAll(
+        "{card}",
+        Array.from({ length: qty }, (_, i) => "DEMO-" + (1234 + i)).join("\n"),
+      )
+      .replaceAll("{qty}", String(qty))
+      .replaceAll("{sku}", value("product", "sku_id")) || "请填写发货模板",
+  );
   field("product", "template").setCustomValidity(
     valid ? "" : $("previewHint").textContent,
   );
@@ -752,7 +859,7 @@ function risk() {
   box.hidden = parts.length < 2;
   return !box.hidden;
 }
-bind(field("product", "template"), risk, "input");
+$("product").addEventListener("input", risk, true);
 field("product", "mode").addEventListener("change", () => {
   const el = field("product", "template"),
     card = value("product", "mode") === "card";
@@ -765,9 +872,13 @@ bind(
   "product",
   () => {
     field("product", "item_id").readOnly = false;
+    field("product", "sku_id").readOnly = false;
     productRevision = "new";
     productSerial++;
-    queueMicrotask(risk);
+    queueMicrotask(() => {
+      if (state?.mock) field("product", "fee_unit").value = "yuan";
+      risk();
+    });
     show("risk", false);
   },
   "reset",
@@ -778,7 +889,7 @@ function products() {
     kind = $("productFilter").value;
   const matches = state.products.filter(
     (p) =>
-      (p.item_id + " " + p.title).toLowerCase().includes(term) &&
+      (itemLabel(p) + " " + p.title).toLowerCase().includes(term) &&
       (kind === "all" ||
         (kind === "low" && p.mode === "card" && p.stock < p.threshold) ||
         (kind === "active" && p.enabled) ||
@@ -788,18 +899,25 @@ function products() {
     ...matches.map((p) =>
       row(
         p.title,
-        p.item_id +
+        itemLabel(p) +
+          (p.unit_price ? " · ¥" + p.unit_price + " × 最多 " + p.max_qty : "") +
           " · " +
           modes[p.mode] +
           (p.mode === "card" ? " · 剩 " + p.stock + " 张" : ""),
         tag(p.enabled ? "启用" : "停用", p.enabled ? "good" : ""),
         button("编辑", async () => {
           const seq = ++productSerial;
-          const info = await api("products/" + p.item_id);
+          const info = await api(
+            "products/" + p.item_id + "?sku_id=" + p.sku_id,
+          );
           if (seq !== productSerial) return;
           productRevision = info.revision;
           fill("product", { ...p, ...info });
+          if (!state.mock && !info.unit_price)
+            field("product", "fee_unit").value = "";
           field("product", "item_id").readOnly = true;
+          field("product", "sku_id").readOnly = true;
+          $("product").scrollIntoView?.({ block: "nearest" });
           risk();
         }),
       ),
@@ -820,7 +938,7 @@ form("product", async () => {
   const auth = state.web?.enabled
     ? await verifyAdmin(
         "正在自动发货，确认修改商品 " +
-          p.item_id +
+          itemLabel(p) +
           " ？排队中的直连订单会复核规则。",
       )
     : token;
@@ -832,7 +950,9 @@ form("product", async () => {
 });
 const cardParams = () =>
   "item_id=" +
-  encodeURIComponent($("pool").value) +
+  encodeURIComponent(parts($("pool").value).item_id) +
+  "&sku_id=" +
+  encodeURIComponent(parts($("pool").value).sku_id) +
   "&status=" +
   $("filter").value;
 async function cards() {
@@ -858,9 +978,9 @@ async function cards() {
   $("previous").disabled = !cardPage;
   $("next").disabled = rows.length <= 50;
   $("import").disabled = !state.products.some(
-    (p) => p.item_id === item && p.mode === "card",
+    (p) => ref(p) === item && p.mode === "card",
   );
-  $("download").disabled = !rows.length;
+  $("download").disabled = $("filter").value === "quarantine" || !rows.length;
 }
 for (const id of ["pool", "filter"])
   bind(
@@ -911,7 +1031,7 @@ bind(
 );
 form("addCards", async () => {
   const payload = {
-    item_id: $("pool").value,
+    ...parts($("pool").value),
     lines: value("addCards", "lines"),
   };
   const r = await api("cards/preview", "POST", payload);
@@ -919,7 +1039,7 @@ form("addCards", async () => {
     return;
   const summary =
     "商品 " +
-    payload.item_id +
+    itemLabel(payload) +
     " · 共 " +
     r.total +
     " 条\n预计新增 " +
@@ -967,7 +1087,7 @@ bind("download", async () => {
   );
   const a = node("a");
   a.href = URL.createObjectURL(blob);
-  a.download = item + "-" + filter + ".txt";
+  a.download = item.replace(":", "-") + "-" + filter + ".txt";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 3000);
 });
@@ -1195,3 +1315,225 @@ setInterval(async () => {
     text("online", "连接中断");
   }
 }, 2500);
+
+let showAllFiles = false;
+function clearSample() {
+  $("sample").value = "";
+  $("sampleResult").replaceChildren();
+}
+function renderReport(id, r, offline = false) {
+  const box = $(id);
+  if (!r) {
+    box.replaceChildren(
+      node("p", "暂无已售快照。可展开下方样本分析，先检查字段与规则。"),
+    );
+    return;
+  }
+  const title = node("div", null, "bar");
+  title.append(
+    node("h3", offline ? "样本分析" : "最近已售快照"),
+    tag(r.total + " 笔 · " + fmt(r.at)),
+  );
+  box.replaceChildren(title);
+  if (offline)
+    box.append(
+      node("p", "样本未核实当前卖家、启用时间、库存和私信，结果仅供排查。"),
+    );
+  if (r.failure) box.append(node("p", r.failure, "sample warn"));
+  for (const [why, n] of Object.entries(r.reasons))
+    box.append(
+      row(why, "", tag(n + " 笔", why === "字段与规则相符" ? "good" : "warn")),
+    );
+  const list = node("details", null, "fold");
+  list.append(node("summary", "字段类型与前 10 笔判定"));
+  for (const v of r.detail)
+    list.append(row("第 " + v.row + " 笔 · " + v.spec, v.reason));
+  for (const [name, counts] of Object.entries(r.fields))
+    list.append(
+      row(
+        name,
+        Object.entries(counts)
+          .map(([k, n]) => k + " " + n)
+          .join(" · ") || "—",
+      ),
+    );
+  box.append(list);
+}
+bind("reportFile", async () => {
+  const d = await api("diagnostics");
+  const a = node("a");
+  a.href = URL.createObjectURL(
+    new Blob([JSON.stringify(d, null, 2)], { type: "application/json" }),
+  );
+  a.download = "harvey-diagnostics.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+});
+function drawDiagnostics(d) {
+  show("reportFile", d.direct);
+  $("inspect").hidden = !d.direct || !d.online;
+  text(
+    "diagHint",
+    d.direct
+      ? "私信状态 · " +
+          d.im +
+          "。只读检查不收单、不发消息，异常时会按连接策略暂停任务。"
+      : "当前模式不连接闲鱼网页端。可以先用样本检查字段和金额。",
+  );
+  const workerNames = {
+    step: "发货",
+    probe: "心跳",
+    reconnect: "重连",
+    push: "推送",
+    poll: "轮询",
+    backup_tick: "备份",
+  };
+  $("workers").replaceChildren(
+    ...d.workers.map((w) =>
+      tag(
+        (workerNames[w.name] || w.name) + (w.healthy ? "正常" : "异常"),
+        w.healthy ? "good" : "warn",
+      ),
+    ),
+  );
+  renderReport("snapshot", d.snapshot);
+  $("trace").replaceChildren(
+    ...d.trace.map((t) =>
+      row(
+        t.stage + " · " + t.outcome,
+        fmt(t.at) + " · " + t.ms + " ms",
+        tag(t.http ? "HTTP " + t.http : "无响应"),
+      ),
+    ),
+  );
+  if (!d.trace.length) text("trace", "暂无记录");
+}
+const backupNames = {
+  manual: "手动备份",
+  auto: "自动备份",
+  rollback: "恢复前快照",
+  upgrade: "升级前快照",
+};
+async function fileAction(file, action) {
+  const download = action === "download";
+  const master = await verifyAdmin(
+    (download ? "下载加密快照" : "校验快照") +
+      " · " +
+      fmt(file.at) +
+      "。原始密钥需单独保管。",
+  );
+  if (!master) return;
+  const r = await api(
+    "backups/" + file.name + "/" + action,
+    "POST",
+    undefined,
+    download,
+    master,
+  );
+  if (!download) {
+    text(
+      "backupHint",
+      "校验通过 · " +
+        fmt(file.at) +
+        " · " +
+        r.orders +
+        " 条订单与消息，" +
+        r.cards +
+        " 张卡密" +
+        (r.legacy ? " · 旧版库" : ""),
+    );
+    return;
+  }
+  const a = node("a");
+  a.download = file.name;
+  a.href = URL.createObjectURL(r);
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}
+async function backups() {
+  const b = await api("backups");
+  text(
+    "backupHint",
+    b.files.length +
+      " 份快照 · 当前隔离 " +
+      b.quarantine +
+      " 张卡密" +
+      (b.files.length ? " · 最近 " + fmt(b.files[0].at) : ""),
+  );
+  text(
+    "recoveryPath",
+    "快照目录为数据卷下的 " +
+      b.mode +
+      "/backups/。完整步骤请查看项目 docs/recovery.md。",
+  );
+  const files = showAllFiles ? b.files : b.files.slice(0, 5);
+  $("backupList").replaceChildren(
+    ...files.map((file) =>
+      row(
+        backupNames[file.kind] + " · " + fmt(file.at),
+        (file.size / 1024).toFixed(1) + " KB · " + file.name,
+        button("校验", () => fileAction(file, "verify")),
+        button("下载", () => fileAction(file, "download")),
+      ),
+    ),
+  );
+  show("moreBackups", b.files.length > 5);
+  text("moreBackups", showAllFiles ? "收起" : "显示全部备份");
+}
+async function operations() {
+  await Promise.all([api("diagnostics").then(drawDiagnostics), backups()]);
+}
+bind("inspect", async () => {
+  try {
+    drawDiagnostics(await api("diagnostics/probe", "POST"));
+    toast("只读检查完成");
+  } finally {
+    await refresh(true);
+  }
+});
+bind("backupNow", async () => {
+  const master = await verifyAdmin(
+    "备份当前数据库。下载后请把加密文件与原密钥分开保存。",
+  );
+  if (!master) return;
+  await api("backups", "POST", undefined, false, master);
+  await backups();
+  toast("已加密备份并验证完整性");
+});
+bind("moreBackups", async () => {
+  showAllFiles = !showAllFiles;
+  await backups();
+});
+bind("clearSample", clearSample);
+bind("demoSample", () => {
+  clearSample();
+  $("sample").value = JSON.stringify(
+    {
+      items: [
+        {
+          bizOrderId: "100001",
+          auctionId: "900001",
+          buyerId: "600001",
+          skuId: "9901",
+          buyAmount: 2,
+          totalFee: "17.00",
+          currency: "CNY",
+          orderStatus: 2,
+          orderStatusMsg: "等待卖家发货",
+          fastRefund: false,
+          createTime: Date.now(),
+        },
+      ],
+      nextPage: false,
+    },
+    null,
+    2,
+  );
+});
+bind("analyze", async () => {
+  const sample = $("sample").value.trim();
+  if (!sample) return toast("请先填入已脱敏的单页样本", true);
+  clearSample();
+  const r = await api("diagnostics/analyze", "POST", { sample });
+  if (view === "operations") renderReport("sampleResult", r, true);
+});

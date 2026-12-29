@@ -1,5 +1,6 @@
 """Authenticated administration API and static single-page console."""
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -17,6 +18,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import defer
 
+from . import backup_store
 from .config import Config
 from .database import (
     Account,
@@ -33,11 +35,13 @@ from .database import (
     stock,
 )
 from .delivery_service import DeliveryService
+from .diagnostics import analyze, policies
 from .goofish_client import GoofishClient
 from .notifier import Channel, notify, target
 from .reconciliation import view as check_view
 from .security import SESSION_TTL, Access, ApiGuard, require_master
-from .xianyu_client import Event, GatewayClient, Identifier, MockClient
+from .terms import REASONS, cents, money, terms_error
+from .xianyu_client import Event, GatewayClient, Identifier, MockClient, Sku
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 CHINA = timezone(timedelta(hours=8))
@@ -52,6 +56,10 @@ class Input(BaseModel):
 class Product(Input):
     revision: str | None = Field(default=None, pattern=r"^(new|[0-9a-f]{64})$")
     item_id: Identifier
+    sku_id: Sku = ""
+    unit_price: str = Field(default="", max_length=14)
+    fee_unit: Literal["yuan", "fen"] = "yuan"
+    max_qty: int = Field(ge=1, le=10, default=1)
     title: str = Field(min_length=1, max_length=100)
     mode: Literal["fixed", "card"]
     template: str = Field(min_length=1, max_length=4000)
@@ -61,6 +69,7 @@ class Product(Input):
 
 class Cards(Input):
     item_id: Identifier
+    sku_id: Sku = ""
     lines: str = Field(min_length=1, max_length=1024000)
 
 
@@ -79,6 +88,10 @@ class Settings(Input):
     channel: Channel
     endpoint: str = Field(default="", max_length=2048)
     chat_id: str = Field(default="", max_length=128)
+
+
+class Sample(Input):
+    sample: str = Field(min_length=2, max_length=131072)
 
 
 class Login(Input):
@@ -211,18 +224,17 @@ def create_app(config=None, client=None, workers=True):
                 await s.scalars(
                     select(ProductRule)
                     .options(defer(ProductRule.template))
-                    .order_by(ProductRule.item_id)
+                    .order_by(ProductRule.item_id, ProductRule.sku_id)
                 )
             ).all()
-            counts = dict(
-                (
-                    await s.execute(
-                        select(CardKey.item_id, func.count())
-                        .where(CardKey.status == "unused")
-                        .group_by(CardKey.item_id)
-                    )
-                ).all()
-            )
+            counts = {
+                (item, sku): n
+                for item, sku, n in await s.execute(
+                    select(CardKey.item_id, CardKey.sku_id, func.count())
+                    .where(CardKey.status == "unused", CardKey.quarantine == 0)
+                    .group_by(CardKey.item_id, CardKey.sku_id)
+                )
+            }
             jobs = (
                 await s.scalars(
                     select(OrderLog)
@@ -283,11 +295,15 @@ def create_app(config=None, client=None, workers=True):
                 "products": [
                     {
                         "item_id": p.item_id,
+                        "sku_id": p.sku_id,
+                        "max_qty": p.max_qty,
+                        "unit_price": money(p.unit_cents),
+                        "fee_unit": p.fee_unit,
                         "title": p.title,
                         "mode": p.mode,
                         "enabled": p.enabled,
                         "threshold": p.threshold,
-                        "stock": counts.get(p.item_id, 0),
+                        "stock": counts.get((p.item_id, p.sku_id), 0),
                     }
                     for p in items
                 ],
@@ -307,6 +323,12 @@ def create_app(config=None, client=None, workers=True):
         return {
             "order_id": j.order_id,
             "item_id": j.item_id,
+            "sku_id": j.sku_id,
+            "quantity": j.quantity,
+            "paid_total": money(j.paid_cents),
+            "expected_total": money(
+                j.unit_cents * j.quantity if j.unit_cents else None
+            ),
             "buyer_id": "•••" + j.buyer_id[-4:] if len(j.buyer_id) > 4 else "•••",
             "mode": j.mode,
             "status": j.status,
@@ -367,6 +389,7 @@ def create_app(config=None, client=None, workers=True):
             query = query.where(
                 (func.instr(OrderLog.order_id, q.strip()) > 0)
                 | (func.instr(OrderLog.item_id, q.strip()) > 0)
+                | (func.instr(OrderLog.sku_id, q.strip()) > 0)
             )
         async with svc.db.session() as s:
             rows = (
@@ -399,6 +422,13 @@ def create_app(config=None, client=None, workers=True):
             return {
                 **job_view(row),
                 "check": check_view(await s.get(OrderCheck, order_id)),
+                "card_ids": list(
+                    await s.scalars(
+                        select(CardKey.id)
+                        .where(CardKey.order_id == order_id)
+                        .order_by(CardKey.slot)
+                    )
+                ),
                 "card_id": await s.scalar(
                     select(CardKey.id).where(CardKey.order_id == order_id)
                 ),
@@ -454,9 +484,17 @@ def create_app(config=None, client=None, workers=True):
                 job.status = "confirmed"
                 job.finished_at = time.time()
             elif job.status == "unmapped" and data.action == "bind":
-                rule = await s.get(ProductRule, job.item_id)
+                rule = await s.get(ProductRule, (job.item_id, job.sku_id))
                 if not rule or not rule.enabled:
                     raise HTTPException(409, "请先启用对应商品")
+                problem = terms_error(
+                    rule, job.quantity, job.fee_raw, real=not svc.db.config.mock
+                )
+                if problem:
+                    raise HTTPException(409, REASONS[problem])
+                job.unit_cents, job.fee_unit = rule.unit_cents, rule.fee_unit
+                if rule.unit_cents:
+                    job.paid_cents = cents(job.fee_raw, rule.fee_unit)
                 record(s, "manual.bind", order=job.order_id, item=job.item_id)
                 job.mode, job.body, job.status = rule.mode, rule.template, "queued"
             else:
@@ -467,10 +505,80 @@ def create_app(config=None, client=None, workers=True):
         # Each save re-encrypts the template with a fresh IV, including metadata changes.
         return hashlib.sha256(p.template.encode()).hexdigest() if p else "new"
 
-    @api.get("/products/{item_id}")
-    async def product(item_id: Identifier, svc=service_dep):
+    @api.get("/backups")
+    async def backups(svc=service_dep):
+        rows = await asyncio.to_thread(backup_store.inventory, svc.db)
         async with svc.db.session() as s:
-            p = await s.get(ProductRule, item_id)
+            isolated = await s.scalar(
+                select(func.count()).select_from(CardKey).where(CardKey.quarantine != 0)
+            )
+        return {"files": rows, "quarantine": isolated, "mode": svc.db.root.name}
+
+    async def backup_action(request, svc, fn, *args):
+        require_master(request)
+        try:
+            return await asyncio.to_thread(fn, svc.db, *args)
+        except BlockingIOError:
+            raise HTTPException(409, "备份任务正在执行") from None
+        except Exception:
+            raise HTTPException(
+                409, "备份或完整性验证未通过，请核对密钥、文件和可用空间"
+            ) from None
+
+    @api.post("/backups")
+    async def backup(request: Request, svc=service_dep):
+        return await backup_action(request, svc, backup_store.create)
+
+    @api.post("/backups/{name}/verify")
+    async def verify_backup(name: str, request: Request, svc=service_dep):
+        return await backup_action(request, svc, backup_store.verify, name)
+
+    @api.post("/backups/{name}/download")
+    async def download(name: str, request: Request, svc=service_dep):
+        path = await backup_action(request, svc, backup_store.location, name)
+        return FileResponse(path, filename=name, media_type="application/octet-stream")
+
+    @api.get("/diagnostics")
+    async def diagnostics(svc=service_dep):
+        web = svc.web
+        return {
+            "direct": bool(web),
+            "online": svc.online,
+            "snapshot": web.diagnostic if web else None,
+            "trace": list(reversed(web.api.trace)) if web else [],
+            "im": web.im_stage if web else "未连接直连适配器",
+            "workers": svc.worker_status(),
+        }
+
+    @api.post("/diagnostics/analyze")
+    async def sample(data: Sample, svc=service_dep):
+        try:
+            return analyze(data.sample, await policies(svc.db))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @api.post("/diagnostics/probe")
+    async def inspect_orders(svc=service_dep):
+        async with svc.control:
+            if not svc.web or not svc.online:
+                raise HTTPException(409, "请先在直连模式完成账号检测")
+            if svc.manual_scan > time.monotonic():
+                raise HTTPException(429, "请在 30 秒后再次查询")
+            svc.manual_scan = time.monotonic() + 30
+            try:
+                await asyncio.wait_for(svc.web.scan(), 30)
+                await svc.web.persist()
+            except Exception as exc:
+                await svc.read_error(exc, "订单诊断未通过")
+                raise HTTPException(
+                    409, "诊断未完成，已暂停，请检查最新接口记录"
+                ) from None
+            return await diagnostics(svc)
+
+    @api.get("/products/{item_id}")
+    async def product(item_id: Identifier, sku_id: Sku = "", svc=service_dep):
+        async with svc.db.session() as s:
+            p = await s.get(ProductRule, (item_id, sku_id))
             if not p:
                 raise HTTPException(404, "未找到商品")
             return {
@@ -478,6 +586,10 @@ def create_app(config=None, client=None, workers=True):
                 "revision": revision(p),
                 "title": p.title,
                 "item_id": p.item_id,
+                "sku_id": p.sku_id,
+                "max_qty": p.max_qty,
+                "unit_price": money(p.unit_cents),
+                "fee_unit": p.fee_unit,
                 "mode": p.mode,
                 "threshold": p.threshold,
                 "enabled": p.enabled,
@@ -491,6 +603,34 @@ def create_app(config=None, client=None, workers=True):
             or len(data.item_id) > 40
         ):
             raise HTTPException(422, "网页直连请填写数字商品 ID")
+        if (
+            svc.web
+            and data.sku_id
+            and (
+                not data.sku_id.isdigit()
+                or data.sku_id.startswith("0")
+                or len(data.sku_id) > 40
+            )
+        ):
+            raise HTTPException(422, "直连 SKU 须为非零数字 ID")
+        if data.mode == "fixed" and data.max_qty != 1:
+            raise HTTPException(422, "固定内容仅支持单件")
+        try:
+            price = cents(data.unit_price) if data.unit_price else None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if (
+            data.enabled
+            and (not svc.db.config.mock or data.sku_id or data.max_qty > 1)
+            and not price
+        ):
+            raise HTTPException(422, "请先填写每件实付单价（元）")
+        if (
+            data.enabled
+            and not svc.db.config.mock
+            and "fee_unit" not in data.model_fields_set
+        ):
+            raise HTTPException(422, "需明确选择平台总金额单位")
         if data.template.count("{card}") != int(data.mode == "card"):
             raise HTTPException(422, "卡密模板必须恰含一个 {card}，固定话术不能包含它")
         async with svc.control, svc.db.write() as s:
@@ -498,7 +638,7 @@ def create_app(config=None, client=None, workers=True):
                 require_master(request)
             if data.revision is None and not request.state.master:
                 raise HTTPException(409, "请重新打开当前商品后再保存")
-            p = await s.get(ProductRule, data.item_id)
+            p = await s.get(ProductRule, (data.item_id, data.sku_id))
             if data.revision is not None and data.revision != revision(p):
                 raise HTTPException(409, "商品已存在或已被修改，请重新打开最新规则")
             record(
@@ -506,8 +646,21 @@ def create_app(config=None, client=None, workers=True):
                 "product.saved" if data.enabled else "product.disabled",
                 item=data.item_id,
             )
+            if data.enabled and await s.scalar(
+                select(ProductRule.item_id)
+                .where(
+                    ProductRule.item_id == data.item_id,
+                    ProductRule.enabled.is_(True),
+                    (ProductRule.sku_id == "")
+                    if data.sku_id
+                    else (ProductRule.sku_id != ""),
+                )
+                .limit(1)
+            ):
+                raise HTTPException(409, "同商品不能同时启用无规格和有规格规则")
             if not p:
-                p = ProductRule(item_id=data.item_id)
+                p = ProductRule(item_id=data.item_id, sku_id=data.sku_id)
+            p.max_qty, p.unit_cents, p.fee_unit = data.max_qty, price, data.fee_unit
             p.mode, p.title, p.threshold, p.enabled = (
                 data.mode,
                 data.title,
@@ -516,27 +669,30 @@ def create_app(config=None, client=None, workers=True):
             )
             p.template = svc.db.seal(data.template)
             s.add(p)
-            if await stock(s, p.item_id) >= p.threshold:
+            if await stock(s, p.item_id, p.sku_id) >= p.threshold:
                 p.low = False
         return {"ok": True}
 
-    def card_query(item_id, status):
-        q = select(CardKey).where(CardKey.item_id == item_id)
-        if status != "all":
-            q = q.where(CardKey.status == status)
+    def card_query(item_id, status, sku_id):
+        q = select(CardKey).where(CardKey.item_id == item_id, CardKey.sku_id == sku_id)
+        if status == "quarantine":
+            q = q.where(CardKey.quarantine != 0)
+        elif status != "all":
+            q = q.where(CardKey.status == status, CardKey.quarantine == 0)
         return q.order_by(CardKey.id.desc())
 
     @api.get("/cards")
     async def cards(
         item_id: Identifier,
-        status: Literal["all", "used", "unused"] = "all",
+        sku_id: Sku = "",
+        status: Literal["all", "used", "unused", "quarantine"] = "all",
         offset: int = Query(0, ge=0, le=10000000),
         limit: int = Query(50, ge=1, le=51),
         svc=service_dep,
     ):
         async with svc.db.session() as s:
             rows = await s.scalars(
-                card_query(item_id, status)
+                card_query(item_id, status, sku_id)
                 .options(defer(CardKey.secret))
                 .offset(offset)
                 .limit(limit)
@@ -544,7 +700,12 @@ def create_app(config=None, client=None, workers=True):
             return [
                 {
                     "id": c.id,
-                    "status": c.status,
+                    "status": "blocked"
+                    if c.quarantine == 2
+                    else "quarantine"
+                    if c.quarantine
+                    else c.status,
+                    "slot": c.slot,
                     "order_id": c.order_id,
                     "buyer_id": "•••" + c.buyer_id[-4:]
                     if c.buyer_id and len(c.buyer_id) > 4
@@ -568,13 +729,17 @@ def create_app(config=None, client=None, workers=True):
     async def preview_cards(data: Cards, svc=service_dep):
         lines = parse_cards(data)
         async with svc.db.session() as s:
-            p = await s.get(ProductRule, data.item_id)
+            p = await s.get(ProductRule, (data.item_id, data.sku_id))
             if not p or p.mode != "card":
                 raise HTTPException(409, "请选择卡密商品")
             waiting = await s.scalar(
                 select(func.count())
                 .select_from(OrderLog)
-                .where(OrderLog.item_id == data.item_id, OrderLog.status == "empty")
+                .where(
+                    OrderLog.item_id == data.item_id,
+                    OrderLog.sku_id == data.sku_id,
+                    OrderLog.status == "empty",
+                )
             )
             return {**await svc.db.preview_cards(s, lines), "waiting": waiting}
 
@@ -582,16 +747,17 @@ def create_app(config=None, client=None, workers=True):
     async def add_cards(data: Cards, svc=service_dep):
         lines = parse_cards(data)
         async with svc.db.write() as s:
-            p = await s.get(ProductRule, data.item_id)
+            p = await s.get(ProductRule, (data.item_id, data.sku_id))
             if not p or p.mode != "card":
                 raise HTTPException(409, "请选择卡密商品")
-            count = await svc.db.add_cards(s, p.item_id, lines)
+            count = await svc.db.add_cards(s, p.item_id, lines, p.sku_id)
         return {"added": count, "duplicates": len(lines) - count}
 
     @api.post("/cards/export")
     async def export(
         request: Request,
         item_id: Identifier,
+        sku_id: Sku = "",
         status: Literal["all", "used", "unused"] = "unused",
         svc=service_dep,
     ):
@@ -602,7 +768,9 @@ def create_app(config=None, client=None, workers=True):
         async def stream():
             async with svc.db.session() as s:
                 records = await s.stream_scalars(
-                    card_query(item_id, status).execution_options(yield_per=100)
+                    card_query(item_id, status, sku_id)
+                    .where(CardKey.quarantine == 0)
+                    .execution_options(yield_per=100)
                 )
                 async for row in records:
                     yield svc.db.open(row.secret) + "\n"
@@ -611,7 +779,7 @@ def create_app(config=None, client=None, workers=True):
             stream(),
             media_type="text/plain",
             headers={
-                "Content-Disposition": f'attachment; filename="{item_id}-{status}.txt"'
+                "Content-Disposition": f'attachment; filename="{item_id}{("-" + sku_id) if sku_id else ""}-{status}.txt"'
             },
         )
 

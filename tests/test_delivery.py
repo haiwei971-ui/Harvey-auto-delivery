@@ -107,6 +107,68 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ONE", self.client.send.await_args.args[-1])
         self.assertEqual(self.client.send.await_count, 6)
 
+    async def multi_rule(self):
+        async with self.db.write() as s:
+            rule = await s.get(ProductRule, ("demo-card", ""))
+            rule.unit_cents = 29
+            rule.max_qty = 2
+            rule.template = self.db.seal("{card}")
+
+    def multi_event(self, i):
+        return Event(
+            kind="paid",
+            item_id="demo-card",
+            buyer_id="buyer",
+            order_id=str(i),
+            quantity=2,
+            paid_amount="0.58",
+        )
+
+    async def test_two_card_claims_are_atomic_under_contention(self):
+        await self.multi_rule()
+        await asyncio.gather(
+            *(self.service.submit(self.multi_event(i)) for i in range(10))
+        )
+        result = await asyncio.gather(*(self.service.claim() for _ in range(10)))
+        batches = [r[2].splitlines() for r in result if r]
+        self.assertEqual([len(b) for b in batches], [2, 2])
+        self.assertEqual(len(set(batches[0] + batches[1])), 4)
+        async with self.db.session() as s:
+            cards = list(await s.scalars(select(CardKey).order_by(CardKey.id)))
+            self.assertEqual([c.slot for c in cards], [1, 2, 1, 2, None])
+            self.assertEqual(cards[0].order_id, cards[1].order_id)
+            self.assertNotEqual(cards[0].order_id, cards[2].order_id)
+
+    async def test_confirmed_rejection_reuses_all_cards(self):
+        await self.multi_rule()
+        self.client.send.side_effect = [NotSent(), None]
+        await self.service.submit(self.multi_event("a"))
+        await self.service.step()
+        async with self.db.write() as s:
+            (await s.get(OrderLog, "a")).due = 0
+        await self.service.step()
+        calls = self.client.send.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(len(calls[0].args[-1].splitlines()), 2)
+
+    async def test_order_total_or_price_change_holds_entire_group(self):
+        await self.multi_rule()
+        await self.service.submit(self.multi_event(1))
+        self.assertEqual(
+            await self.service.submit(
+                self.multi_event(1).model_copy(update={"paid_amount": "0.57"})
+            ),
+            "conflict",
+        )
+        await self.service.submit(self.multi_event(2))
+        async with self.db.write() as s:
+            (await s.get(ProductRule, ("demo-card", ""))).unit_cents = 30
+        await self.service.step()
+        for i in ("1", "2"):
+            self.assertEqual((await self.job(i)).status, "held")
+        self.client.send.assert_not_awaited()
+
     async def test_concurrent_claims_and_replenishment(self):
         await asyncio.gather(*(self.service.submit(paid(i)) for i in range(12)))
         # Intentionally bypass the in-process dispatch lock and race SQLite connections.
@@ -203,7 +265,9 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_snapshot_and_offline_gate(self):
         await self.service.submit(paid(item="demo-guide"))
         async with self.db.write() as s:
-            (await s.get(ProductRule, "demo-guide")).template = self.db.seal("changed")
+            (await s.get(ProductRule, ("demo-guide", ""))).template = self.db.seal(
+                "changed"
+            )
         self.client.intercepted = True
         await self.service.probe()
         self.assertFalse(self.service.online)

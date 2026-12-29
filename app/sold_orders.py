@@ -3,9 +3,9 @@
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from .goofish_transport import NUMERIC, WebError
+from .terms import MAX_QTY, line_error, sku
 
 
 class PageOverlap(Exception):
@@ -134,64 +134,32 @@ def shipped(row, seller, key, item, buyer):
     )
 
 
-def has_variation(row):
-    # Only inspect known structured fields, never product titles or chat text.
-    flags = {"issku", "ismultisku", "isbargain", "skuid"}
-    prefixes = ("sku", "spec", "propname", "propvalue", "propertyname", "propertyvalue")
-    for part in (row, row.get("itemInfo"), row.get("auctionInfo")):
-        if part is None:
-            continue
-        if not isinstance(part, dict):
-            return True
-        for name, value in part.items():
-            key = name.replace("_", "").lower()
-            if key in flags:
-                if value is not None and str(value).strip().lower() not in {
-                    "",
-                    "0",
-                    "false",
-                    "no",
-                }:
-                    return True
-            elif key.startswith(prefixes) and value not in (None, "", [], {}):
-                return True
-        if str(part.get("idleTradeType", "")).strip().upper() == "BARGAIN":
-            return True
-    return False
-
-
-def exclusion(row, seller, since):
+def exclusion(row, seller, since, *, detailed=False):
     if str(row.get("orderStatus")) != "2":
         return "非待发货"
     if not refund_clear(row):
         return "退款或售后状态不明确"
-    if str(row.get("buyAmount")) != "1":
-        return "数量不等于一或未知"
-    # This edition has no SKU-specific fulfilment. Never guess which code to send.
-    if has_variation(row):
-        return "规格或议价订单需人工核对"
-    for part in (row.get("itemInfo"), row.get("auctionInfo")):
-        if part and (
-            (str(part.get("buyAmount", "1")) != "1")
-            or any(
-                str(part[key]) != str(row.get("auctionId"))
-                for key in ("itemId", "auctionId")
-                if key in part
-            )
-        ):
-            return "商品或数量信息冲突"
+    qty = str(row.get("buyAmount"))
+    if (
+        not re.fullmatch(r"[1-9][0-9]?", qty)
+        or int(qty) > MAX_QTY
+        or (not detailed and qty != "1")
+    ):
+        return "数量超限或未知"
+    variant = sku(row)
+    if variant is None or (variant and not detailed):
+        return "规格不明确、混合或议价订单"
+    if problem := line_error(row):
+        return problem
     if not payment_label(row.get("orderStatusMsg")):
         return "付款状态不明确"
     if not since < created(row) <= time.time() + 5:
         return "不在自动发货时间内"
-    price = str(row.get("totalFee", ""))
-    if not re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,4})?", price) or Decimal(price) <= 0:
-        return "金额异常或缺失"
     ids = [str(row.get(k, "")) for k in ("bizOrderId", "auctionId", "buyerId")]
     if not all(NUMERIC.fullmatch(v) for v in ids) or not same_record(row, seller, *ids):
         return "订单或买卖双方信息不完整"
     return ""
 
 
-def eligible(row, seller, since):
-    return not exclusion(row, seller, since)
+def eligible(row, seller, since, *, detailed=False):
+    return not exclusion(row, seller, since, detailed=detailed)

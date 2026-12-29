@@ -236,6 +236,8 @@ class DirectFixture:
         rule = {
             "item_id": PRODUCT,
             "title": "fixture",
+            "unit_price": "8.50",
+            "fee_unit": "yuan",
             "mode": "card" if card else "fixed",
             "template": "code {card}" if card else "guide",
         }
@@ -617,8 +619,8 @@ class DirectTests(DirectFixture, unittest.IsolatedAsyncioTestCase):
         await self.enable()
         await self.enqueue()
 
-        async def interrupt(s, item):
-            result = await stock(s, item)
+        async def interrupt(s, item, sku_id=""):
+            result = await stock(s, item, sku_id)
             if result == 1:
                 self.svc.web.stopping.set()
             return result

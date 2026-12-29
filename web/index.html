@@ -2,7 +2,10 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
     <title>Harvey · 自动发货</title>
     <link rel="stylesheet" href="/web/styles.css" />
     <script src="/web/app.js" defer></script>
@@ -38,6 +41,19 @@
         <path d="M3 7h4m6 0h8M3 17h9m6 0h3" />
         <circle cx="10" cy="7" r="3" />
         <circle cx="15" cy="17" r="3" />
+      </symbol>
+      <symbol id="pulse" viewBox="0 0 24 24">
+        <path d="M2 12h5l3-9 4 18 3-9h5" />
+      </symbol>
+      <symbol id="ledger" viewBox="0 0 24 24">
+        <path d="M5 3h14v18l-3-2-4 2-4-2-3 2zM9 8h6m-6 5h4" />
+      </symbol>
+      <symbol id="clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l4 2" />
+      </symbol>
+      <symbol id="reload" viewBox="0 0 24 24">
+        <path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6" />
       </symbol>
     </svg>
     <div id="toast" role="status" hidden></div>
@@ -79,45 +95,67 @@
           <button data-view="replies">
             <svg><use href="#msg" /></svg>自动回复
           </button>
+          <button data-view="operations">
+            <svg><use href="#pulse" /></svg>诊断备份
+          </button>
           <button data-view="settings">
             <svg><use href="#tune" /></svg>系统设置
           </button>
         </nav>
+        <div class="sideInfo">
+          <span class="liveDot"></span><span id="sideStatus"></span
+          ><small id="lastUpdate"></small>
+        </div>
         <button id="logout" class="quiet">退出登录</button>
       </aside>
       <main>
         <header class="bar">
           <div>
-            <div class="eyebrow">HARVEY / AUTO DELIVERY</div>
+            <div class="eyebrow">HARVEY &nbsp; / &nbsp; 自动发货</div>
             <h1 id="heading">工作台</h1>
           </div>
           <div class="actions">
             <span id="mode" class="tag"></span
             ><button id="stopNow" class="danger" hidden>停止自动发货</button
-            ><button id="refresh">刷新</button
+            ><button id="refresh" aria-label="刷新">
+              <svg class="icon"><use href="#reload" /></svg
+              ><span>刷新</span></button
             ><button id="simulate" class="primary" hidden>＋ 模拟新订单</button>
           </div>
         </header>
         <div id="banner" hidden></div>
         <div id="workerAlert" role="alert" hidden></div>
         <section id="home">
-          <div class="grid gap-4 grid-cols-2 xl:grid-cols-4 mb-5">
+          <div class="metrics grid gap-4 grid-cols-2 xl:grid-cols-4 mb-5">
             <article class="panel hero">
-              <span>账号状态</span><strong id="online">—</strong
+              <svg class="metricIcon"><use href="#pulse" /></svg
+              ><span>账号状态</span><strong id="online">—</strong
               ><small id="reason"></small>
             </article>
             <article class="panel">
-              <span>今日出单</span><strong id="today">0</strong
+              <svg class="metricIcon"><use href="#ledger" /></svg
+              ><span>今日出单</span><strong id="today">0</strong
               ><small>北京时间 · 已付款订单</small>
             </article>
             <article class="panel">
-              <span>可用卡密</span><strong id="stock">0</strong
+              <svg class="metricIcon"><use href="#card" /></svg
+              ><span>可用卡密</span><strong id="stock">0</strong
               ><small id="shortage"></small>
             </article>
             <article class="panel">
-              <span>待处理</span><strong id="pending">0</strong
+              <svg class="metricIcon"><use href="#clock" /></svg
+              ><span>待处理</span><strong id="pending">0</strong
               ><small>含待发、缺货、待核对</small>
             </article>
+          </div>
+          <div class="quick mb-5">
+            <button data-view="products">
+              <svg class="icon"><use href="#cube" /></svg>配置商品</button
+            ><button data-view="cards">
+              <svg class="icon"><use href="#card" /></svg>管理卡密</button
+            ><button data-view="operations">
+              <svg class="icon"><use href="#pulse" /></svg>协议诊断
+            </button>
           </div>
           <div class="panel mb-5" id="syncBox" hidden>
             <div class="bar">
@@ -157,7 +195,7 @@
                 id="orderQuery"
                 type="search"
                 aria-label="搜索订单"
-                placeholder="搜索订单号、消息号或商品 ID"
+                placeholder="搜索订单号、消息号、商品或 SKU"
                 maxlength="110"
               />
               <select id="orderStatus" aria-label="筛选状态">
@@ -171,7 +209,7 @@
                   <tr>
                     <th>收单时间</th>
                     <th>订单 / 消息号</th>
-                    <th>商品 ID</th>
+                    <th>商品 / SKU</th>
                     <th>交付方式</th>
                     <th>尝试</th>
                     <th>状态</th>
@@ -215,7 +253,7 @@
                   type="search"
                   id="productQuery"
                   aria-label="搜索商品"
-                  placeholder="搜索名称或商品 ID"
+                  placeholder="搜索名称、商品 ID 或 SKU"
                 />
                 <select id="productFilter" aria-label="筛选商品">
                   <option value="all">全部商品</option>
@@ -239,6 +277,13 @@
                   maxlength="96"
               /></label>
               <label
+                >SKU ID <small>无规格商品留空</small
+                ><input
+                  name="sku_id"
+                  maxlength="64"
+                  placeholder="每个规格单独建一条规则"
+              /></label>
+              <label
                 >商品名称<input name="title" required maxlength="100"
               /></label>
               <div class="pair">
@@ -258,6 +303,32 @@
                     required
                 /></label>
               </div>
+              <div class="pair">
+                <label
+                  >单价（元）<input
+                    name="unit_price"
+                    inputmode="decimal"
+                    maxlength="14"
+                    placeholder="如 8.50"
+                /></label>
+                <label
+                  >每单最多件数<input
+                    name="max_qty"
+                    type="number"
+                    min="1"
+                    max="10"
+                    value="1"
+                    required
+                /></label>
+              </div>
+              <label
+                >平台总额单位<select name="fee_unit" required>
+                  <option value="">请核实 totalFee 的单位</option>
+                  <option value="yuan">元 · 8.50 表示 8 元 5 角</option>
+                  <option value="fen">分 · 850 表示 8 元 5 角</option>
+                </select></label
+              >
+              <div class="sample" id="calcHint"></div>
               <label
                 >发货模板<textarea
                   name="template"
@@ -268,7 +339,8 @@
 感谢购买，您的卡密为 {card}</textarea>
               </label>
               <p>
-                卡密模式请保留一个 {card} 占位符。固定内容可直接填写话术和链接。
+                卡密模板保留一个 {card}，多件会逐行列出。可用 {qty}
+                表示件数，{sku} 表示规格 ID。固定内容只支持单件。
               </p>
               <div class="sample">
                 <small id="previewHint">买家将看到</small>
@@ -291,6 +363,7 @@
                   <option value="all">全部状态</option>
                   <option value="unused">未使用</option>
                   <option value="used">已绑定</option>
+                  <option value="quarantine">隔离与禁用</option>
                 </select></label
               >
             </div>
@@ -299,7 +372,7 @@
               ><button id="import" class="primary">批量导入</button>
             </div>
             <p>
-              已绑定表示卡密已分配给订单，实际送达情况请查看工作台。导出包含完整卡密。
+              已绑定表示卡密已分配给订单，实际送达情况请查看工作台。导出包含完整卡密，已隔离的库存不参与导出。
             </p>
           </div>
           <div class="panel">
@@ -486,6 +559,70 @@
             <div id="activity"></div>
           </div>
         </section>
+        <section id="operations" hidden>
+          <div class="split">
+            <div class="panel">
+              <div class="bar">
+                <h2>协议诊断</h2>
+                <button id="inspect" class="primary" hidden>只读检查</button>
+              </div>
+              <p id="diagHint"></p>
+              <div id="workers" class="health"></div>
+              <div id="snapshot" aria-live="polite"></div>
+              <button id="reportFile" class="quiet" hidden>
+                下载脱敏诊断报告
+              </button>
+              <details class="fold">
+                <summary>查看接口记录</summary>
+                <div id="trace"></div>
+              </details>
+              <details class="fold" id="replay">
+                <summary>分析脱敏样本</summary>
+                <p>
+                  只提交脱敏的已售列表单页 JSON，最多 10 笔。不要粘贴
+                  Cookie、卡密或原始身份信息。样本由本机服务处理，不写库、不调用闲鱼。
+                </p>
+                <label
+                  >已售订单响应<textarea
+                    spellcheck="false"
+                    autocomplete="off"
+                    id="sample"
+                    rows="5"
+                    placeholder='{"items":[],"nextPage":false}'
+                  ></textarea>
+                </label>
+                <div class="actions">
+                  <button id="analyze" class="primary">分析样本</button
+                  ><button id="demoSample">填入示例</button
+                  ><button id="clearSample">清空</button>
+                </div>
+                <div id="sampleResult" aria-live="polite"></div>
+              </details>
+            </div>
+            <div class="panel">
+              <div class="bar">
+                <h2>加密备份</h2>
+                <button class="primary" id="backupNow">立即备份</button>
+              </div>
+              <p>
+                每小时检查一次，间隔满 24 小时自动备份，保留最近 7
+                份自动快照。请另存原始密钥，下载文件不含密钥。
+              </p>
+              <div class="sample" id="backupHint"></div>
+              <div id="backupList"></div>
+              <button id="moreBackups" class="quiet" hidden>
+                显示全部备份
+              </button>
+              <details class="fold">
+                <summary>如何安全恢复</summary>
+                <p>
+                  先下载并验证快照，保留当前数据库和原密钥。停止服务后在服务器上使用项目的恢复命令。恢复后所有规则停用，未使用卡密需逐张核对后解隔离。请核对备份时间之后的全部订单。
+                </p>
+                <p id="recoveryPath"></p>
+              </details>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
     <dialog id="verifyModal" aria-labelledby="verifyTitle">
@@ -526,6 +663,25 @@
         </div>
         <p>只消耗模拟库存。若已启用通知，将向所选渠道发送带模拟标识的提醒。</p>
         <label>商品<select name="item_id" required></select></label>
+        <div class="pair" id="amountLine">
+          <label
+            >购买件数<input
+              type="number"
+              name="quantity"
+              min="1"
+              max="10"
+              value="1"
+              required
+          /></label>
+          <label
+            ><span id="amountUnit">平台实付（元）</span
+            ><input
+              name="paid_amount"
+              inputmode="decimal"
+              maxlength="14"
+              placeholder="未定价"
+          /></label>
+        </div>
         <label
           >买家 ID<input name="buyer_id" value="demo-buyer" required
         /></label>

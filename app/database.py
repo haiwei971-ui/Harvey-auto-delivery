@@ -1,5 +1,6 @@
 """Durable jobs, inventory and transactional outbox. One database per mode."""
 
+import asyncio
 import fcntl
 import hashlib
 import hmac
@@ -23,6 +24,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from . import backup_store
 from .config import Config
 
 
@@ -84,6 +86,10 @@ class OrderCheck(Base):
 class ProductRule(Base):
     __tablename__ = "products"
     item_id: Mapped[str] = mapped_column(primary_key=True)
+    sku_id: Mapped[str] = mapped_column(primary_key=True, default="")
+    unit_cents: Mapped[int | None]
+    max_qty: Mapped[int] = mapped_column(default=1)
+    fee_unit: Mapped[str] = mapped_column(default="yuan")
     title: Mapped[str]
     mode: Mapped[str]
     template: Mapped[str]
@@ -93,18 +99,31 @@ class ProductRule(Base):
     __table_args__ = (CheckConstraint("mode IN ('card','fixed')"),)
 
 
+class RecoveryBlock(Base):
+    __tablename__ = "recovery_blocks"
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[str] = mapped_column(primary_key=True)
+
+
 class CardKey(Base):
     __tablename__ = "cards"
     id: Mapped[int] = mapped_column(primary_key=True)
     item_id: Mapped[str]
+    sku_id: Mapped[str] = mapped_column(default="")
+    slot: Mapped[int | None]
+    quarantine: Mapped[int] = mapped_column(default=0)
     secret: Mapped[str]
     fingerprint: Mapped[str] = mapped_column(unique=True)
     status: Mapped[str] = mapped_column(default="unused")
-    order_id: Mapped[str | None] = mapped_column(unique=True)
+    order_id: Mapped[str | None]
     buyer_id: Mapped[str | None]
     used_at: Mapped[float | None]
     __table_args__ = (
-        Index("pool", "item_id", "status", "id"),
+        Index("pool", "item_id", "sku_id", "status", "quarantine", "id"),
+        UniqueConstraint("order_id", "slot"),
+        CheckConstraint(
+            "(status='unused' AND slot IS NULL) OR (status='used' AND slot BETWEEN 1 AND 10 AND slot IS NOT NULL AND quarantine=0)"
+        ),
         CheckConstraint(
             "(status='unused' AND order_id IS NULL AND buyer_id IS NULL AND used_at IS NULL) OR "
             "(status='used' AND order_id IS NOT NULL AND buyer_id IS NOT NULL AND used_at IS NOT NULL)"
@@ -118,6 +137,12 @@ class OrderLog(Base):
     order_id: Mapped[str] = mapped_column(primary_key=True)
     item_id: Mapped[str]
     buyer_id: Mapped[str]
+    sku_id: Mapped[str] = mapped_column(default="")
+    quantity: Mapped[int] = mapped_column(default=1)
+    fee_raw: Mapped[str] = mapped_column(default="")
+    fee_unit: Mapped[str] = mapped_column(default="yuan")
+    unit_cents: Mapped[int | None]
+    paid_cents: Mapped[int | None]
     mode: Mapped[str]
     body: Mapped[str]
     status: Mapped[str]
@@ -182,11 +207,16 @@ class Notice(Base):
     __table_args__ = (Index("due_notices", "status", "due"),)
 
 
-async def stock(s, item_id):
+async def stock(s, item_id, sku_id=""):
     return await s.scalar(
         select(func.count())
         .select_from(CardKey)
-        .where(CardKey.item_id == item_id, CardKey.status == "unused")
+        .where(
+            CardKey.item_id == item_id,
+            CardKey.sku_id == sku_id,
+            CardKey.quarantine == 0,
+            CardKey.status == "unused",
+        )
     )
 
 
@@ -237,10 +267,19 @@ class Database:
         ids = [self.fingerprint(x) for x in unique]
         existing = 0
         for start in range(0, len(ids), 400):
-            existing += await s.scalar(
-                select(func.count())
-                .select_from(CardKey)
-                .where(CardKey.fingerprint.in_(ids[start : start + 400]))
+            existing += len(
+                set(
+                    await s.scalars(
+                        select(CardKey.fingerprint)
+                        .where(CardKey.fingerprint.in_(ids[start : start + 400]))
+                        .union(
+                            select(RecoveryBlock.value).where(
+                                RecoveryBlock.kind == "card",
+                                RecoveryBlock.value.in_(ids[start : start + 400]),
+                            )
+                        )
+                    )
+                )
             )
         return {
             "total": len(values),
@@ -249,37 +288,60 @@ class Database:
             "in_db": existing,
         }
 
-    async def add_cards(self, s, item, values):
+    async def add_cards(self, s, item, values, sku_id=""):
         rows = [
             dict(
                 item_id=item,
+                sku_id=sku_id,
                 secret=self.seal(value),
                 fingerprint=self.fingerprint(value),
             )
             for value in dict.fromkeys(values)
         ]
-        before = await stock(s, item)
+        blocked = set()
+        for start in range(0, len(rows), 400):
+            blocked.update(
+                await s.scalars(
+                    select(RecoveryBlock.value).where(
+                        RecoveryBlock.kind == "card",
+                        RecoveryBlock.value.in_(
+                            [r["fingerprint"] for r in rows[start : start + 400]]
+                        ),
+                    )
+                )
+            )
+        rows = [r for r in rows if r["fingerprint"] not in blocked]
+        if not rows:
+            return 0
+        before = await stock(s, item, sku_id)
         await s.execute(
             insert(CardKey).on_conflict_do_nothing(index_elements=["fingerprint"]), rows
         )
-        remaining = await stock(s, item)
-        rule = await s.get(ProductRule, item)
+        remaining = await stock(s, item, sku_id)
+        rule = await s.get(ProductRule, (item, sku_id))
         if remaining >= rule.threshold:
             rule.low = False
         if remaining > before:
             record(s, "cards.import", item=item, count=remaining - before)
             # Do not wake every backlogged order on a small replenishment.
-            waiting = (
-                select(OrderLog.order_id)
-                .where(OrderLog.item_id == item, OrderLog.status == "empty")
+            waiting = await s.scalars(
+                select(OrderLog)
+                .where(
+                    OrderLog.item_id == item,
+                    OrderLog.sku_id == sku_id,
+                    OrderLog.status == "empty",
+                    OrderLog.quantity <= remaining,
+                )
                 .order_by(OrderLog.created_at, OrderLog.order_id)
-                .limit(remaining - before)
+                .limit(remaining)
             )
-            await s.execute(
-                update(OrderLog)
-                .where(OrderLog.order_id.in_(waiting))
-                .values(status="queued")
-            )
+            budget = remaining
+            for job in waiting:
+                if job.quantity <= budget:
+                    job.status = "queued"
+                    budget -= job.quantity
+                if not budget:
+                    break
         return remaining - before
 
     async def start(self):
@@ -303,6 +365,8 @@ class Database:
         self.cipher = Fernet(self.key)
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            await migrate(conn, self)
             await conn.run_sync(Base.metadata.create_all)
             await install_history(conn)
         async with self.write() as s:
@@ -389,3 +453,47 @@ class Database:
         await self.engine.dispose()
         if hasattr(self, "lock_file"):
             self.lock_file.close()
+
+
+async def migrate(conn, db):
+    """Rebuild only legacy tables whose uniqueness constraints need to change."""
+    info = await conn.exec_driver_sql("PRAGMA table_info(products)")
+    names = {r[1] for r in info}
+    if not names or "sku_id" in names:
+        return
+    check = (
+        await conn.exec_driver_sql("SELECT check_key FROM account WHERE id=1")
+    ).scalar()
+    if not check or db.open(check) != "harvey":
+        raise RuntimeError("密钥不匹配，取消升级")
+    await asyncio.to_thread(backup_store.create, db, "upgrade")
+    # SQLite DDL is inside the explicit BEGIN IMMEDIATE above. Index names
+    # are global, so release the legacy index before creating the new pool.
+    await conn.exec_driver_sql("DROP INDEX IF EXISTS pool")
+    for table in (ProductRule.__table__, CardKey.__table__):
+        await conn.exec_driver_sql(
+            f"ALTER TABLE {table.name} RENAME TO old_{table.name}"
+        )
+        await conn.run_sync(table.create)
+    enabled = "enabled" if db.config.mock else "0"
+    await conn.exec_driver_sql(f"""INSERT INTO products (item_id,sku_id,title,mode,template,threshold,enabled,low,max_qty,fee_unit)
+        SELECT item_id,'',title,mode,template,threshold,{enabled},low,1,'yuan' FROM old_products""")
+    await conn.exec_driver_sql("""INSERT INTO cards(id,item_id,sku_id,slot,quarantine,secret,fingerprint,status,order_id,buyer_id,used_at)
+        SELECT id,item_id,'',CASE WHEN status='used' THEN 1 ELSE NULL END,0,secret,fingerprint,status,order_id,buyer_id,used_at FROM old_cards""")
+    for table in ("products", "cards"):
+        await conn.exec_driver_sql(f"DROP TABLE old_{table}")
+    for definition in (
+        "sku_id TEXT NOT NULL DEFAULT ''",
+        "quantity INTEGER NOT NULL DEFAULT 1",
+        "fee_raw TEXT NOT NULL DEFAULT ''",
+        "fee_unit TEXT NOT NULL DEFAULT 'yuan'",
+        "unit_cents INTEGER",
+        "paid_cents INTEGER",
+    ):
+        await conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN " + definition)
+    if not db.config.mock:
+        await conn.exec_driver_sql(
+            "UPDATE jobs SET status='held' WHERE status IN ('queued','empty','unmapped')"
+        )
+        if (await conn.exec_driver_sql("PRAGMA table_info(web_binding)")).first():
+            await conn.exec_driver_sql("UPDATE web_binding SET since=0,baseline='[]'")

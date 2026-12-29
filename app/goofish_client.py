@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from sqlalchemy import update
 
 from .database import Account, OrderLog, SyncState, WebBinding, record
+from .diagnostics import policies, reason_for, report
 from .goofish_transport import (
     CONSIGN,
     IM_APP,
@@ -25,12 +26,12 @@ from .goofish_transport import (
 from .sold_orders import (
     PageOverlap,
     created,
-    exclusion,
     read_page,
     same_record,
 )
 from .sold_orders import eligible as eligible
 from .sold_orders import shipped as shipped
+from .terms import same_terms, sku
 from .xianyu_client import Batch, Event, Temporary, XianyuClient
 
 
@@ -50,6 +51,9 @@ class GoofishClient(XianyuClient):
         self.last_scan = None
         self.im_checked = None
         self.preview = []
+        self.policies = {}
+        self.diagnostic = None
+        self.im_stage = "尚未检测"
         self.baseline = set()
         self.stopping = asyncio.Event()
         self.prepared = None
@@ -145,7 +149,17 @@ class GoofishClient(XianyuClient):
                     "rowsPerPage": 10,
                 },
             )
-            batch, more = read_page(res, page)
+            try:
+                batch, more = read_page(res, page)
+            except WebError as exc:
+                bad = res.get("items") if isinstance(res, dict) else []
+                self.diagnostic = report(
+                    bad[:10] if isinstance(bad, list) else [],
+                    self.policies,
+                    seller=self.seller,
+                    failure=str(exc),
+                )
+                raise
             for key, row in batch.items():
                 if key in rows:
                     if rows[key] != row:
@@ -160,6 +174,8 @@ class GoofishClient(XianyuClient):
         return rows, more
 
     async def scan(self, *, pages=3, anchors=None):
+        self.policies = await policies(self.db)
+        self.diagnostic = None
         try:
             rows, more = await self.pages(pages, anchors)
         except PageOverlap:
@@ -168,6 +184,13 @@ class GoofishClient(XianyuClient):
                 rows, more = await self.pages(pages, anchors)
             except PageOverlap:
                 raise Temporary() from None
+        self.diagnostic = report(
+            list(rows.values()),
+            self.policies,
+            seller=self.seller,
+            since=self.since,
+            baseline=self.baseline,
+        )
         self.preview = [
             {
                 "tail": key[-4:],
@@ -178,7 +201,7 @@ class GoofishClient(XianyuClient):
                 "created": created(r),
                 "excluded": "开启前已有订单"
                 if key in self.baseline
-                else exclusion(r, self.seller, self.since),
+                else self.reason_for(r),
             }
             for key, r in list(rows.items())[:5]
         ]
@@ -187,8 +210,7 @@ class GoofishClient(XianyuClient):
         self.more = more
         self.pending = sum(str(r.get("orderStatus")) == "2" for r in rows.values())
         self.excluded = self.pending - sum(
-            k not in self.baseline and eligible(r, self.seller, self.since)
-            for k, r in rows.items()
+            k not in self.baseline and not self.reason_for(r) for k, r in rows.items()
         )
         return rows
 
@@ -205,7 +227,7 @@ class GoofishClient(XianyuClient):
                     "reason": "开启前已有订单"
                     if key in self.baseline
                     else (
-                        exclusion(r, self.seller, self.since)
+                        self.reason_for(r)
                         or (
                             "等待轮询，请先核对" if self.since else "只读监听期间未入队"
                         )
@@ -214,19 +236,34 @@ class GoofishClient(XianyuClient):
             )
         return report
 
+    def reason_for(self, row):
+        return reason_for(row, self.policies, self.seller, self.since)
+
     def events(self, rows):
-        return [
-            Event(
-                kind="paid",
-                order_id=key,
-                item_id=str(row["auctionId"]),
-                buyer_id=str(row["buyerId"]),
+        events = []
+        for key, row in rows.items():
+            if (
+                not self.since
+                or key in self.baseline
+                or not eligible(row, self.seller, self.since, detailed=True)
+            ):
+                continue
+            variant = sku(row)
+            item = str(row["auctionId"])
+            if variant and (item, variant) not in self.policies:
+                continue
+            events.append(
+                Event(
+                    kind="paid",
+                    order_id=key,
+                    item_id=item,
+                    buyer_id=str(row["buyerId"]),
+                    sku_id=variant,
+                    quantity=int(row["buyAmount"]),
+                    paid_amount=str(row["totalFee"]),
+                )
             )
-            for key, row in rows.items()
-            if self.since
-            and key not in self.baseline
-            and eligible(row, self.seller, self.since)
-        ]
+        return events
 
     async def poll(self, cookie, cursor):
         rows = await self.scan()
@@ -239,7 +276,8 @@ class GoofishClient(XianyuClient):
             rows = await self.scan(pages=10, anchors={key})
         return rows.get(key)
 
-    async def verify(self, key, item, buyer):
+    async def verify(self, job):
+        key, item, buyer = job.order_id, job.item_id, job.buyer_id
         if self.stopping.is_set() or not self.since or key in self.baseline:
             raise Hold()
         row = await self.lookup(key)
@@ -247,12 +285,14 @@ class GoofishClient(XianyuClient):
             self.stopping.is_set()
             or not row
             or not same_record(row, self.seller, key, item, buyer)
-            or not eligible(row, self.seller, self.since)
+            or not eligible(row, self.seller, self.since, detailed=True)
+            or not same_terms(row, job)
         ):
             raise Hold()
 
     @asynccontextmanager
     async def chat(self):
+        self.im_stage = "私信授权未完成"
         response = await self.api.post(
             IM_TOKEN, {"appKey": IM_APP, "deviceId": self.device}
         )
@@ -260,10 +300,12 @@ class GoofishClient(XianyuClient):
         token = response.get("accessToken")
         if not isinstance(token, str) or not token:
             raise WebError("私信授权未确认")
+        self.im_stage = "连接或注册未完成"
         async with self.connect() as ws:
             chat = Chat(ws)
             await chat.register(token, self.device)
             self.im_checked = time.time()
+            self.im_stage = "注册通过"
             yield chat
 
     @asynccontextmanager
@@ -271,12 +313,12 @@ class GoofishClient(XianyuClient):
         # Single dispatch lock held by the worker. No inventory is claimed until
         # both the chat participants and a fresh seller order read agree.
         async with self.chat() as chat:
+            self.im_stage = "会话核对未完成"
             cid = await chat.conversation(
                 self.seller, job.buyer_id, job.item_id, job.order_id
             )
-            await asyncio.wait_for(
-                self.verify(job.order_id, job.item_id, job.buyer_id), 30
-            )
+            self.im_stage = "会话通过"
+            await asyncio.wait_for(self.verify(job), 30)
             await self.persist()
             self.prepared = (job.order_id, job.item_id, job.buyer_id, chat, cid)
             try:
@@ -295,13 +337,15 @@ class GoofishClient(XianyuClient):
         ):
             raise Hold()
         chat, cid = prepared[3:]
+        self.im_stage = "消息回执未确认"
         await chat.deliver(cid, self.seller, buyer_id, body)
+        self.im_stage = "消息回执通过"
         async with self.db.write() as s:
             job = await s.get(OrderLog, key)
             if not job or job.status != "sending":
                 raise Hold()
             job.status = "im_ack"
-        await self.verify(key, item_id, buyer_id)
+        await self.verify(job)
         # The secret belongs only in the buyer's IM, never in a public proof field.
         await self.api.post(
             CONSIGN,
@@ -314,10 +358,14 @@ class GoofishClient(XianyuClient):
             updated = await self.lookup(key)
             if not updated or str(updated.get("orderStatus")) != "2":
                 break
-            if not eligible(updated, self.seller, self.since):
+            if not eligible(
+                updated, self.seller, self.since, detailed=True
+            ) or not same_terms(updated, job):
                 break
         await self.persist()
-        if not shipped(updated, self.seller, key, item_id, buyer_id):
+        if not shipped(updated, self.seller, key, item_id, buyer_id) or not same_terms(
+            updated, job
+        ):
             raise Hold()
 
     async def close(self):

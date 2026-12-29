@@ -6,10 +6,12 @@ from sqlalchemy import select
 
 from .database import Account, Notice, OrderCheck, OrderLog, SyncState, record
 from .sold_orders import eligible, refund_clear, same_record, shipped
+from .terms import same_terms
 
 WAITING = ("queued", "empty", "unmapped")
 UNCERTAIN = ("im_only", "review")
 LABELS = {
+    "terms": "规格、数量或金额发生变化",
     "matched": "已核实私信受理和平台发货",
     "unknown_im": "平台已发货，私信是否送达仍需人工确认",
     "elsewhere": "平台已发货，本地未确认投递",
@@ -33,11 +35,13 @@ def observation(job, row, seller, since):
         return "closed"
     if not refund_clear(row):
         return "refund"
+    if not same_terms(row, job):
+        return "terms"
     if shipped(row, seller, job.order_id, job.item_id, job.buyer_id):
         if job.status in ("im_only", "sent"):
             return "matched"
         return "unknown_im" if job.status == "review" else "elsewhere"
-    if eligible(row, seller, since if job.status in WAITING else 0):
+    if eligible(row, seller, since if job.status in WAITING else 0, detailed=True):
         if job.status in WAITING:
             return "waiting"
         return "held" if job.status == "held" else "pending"

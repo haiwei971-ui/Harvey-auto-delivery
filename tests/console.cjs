@@ -23,7 +23,12 @@ const calls = [];
 w.fetch = (path, opts) => {
   assert(path.startsWith("/api/"));
   assert(!path.includes(process.env.TEST_TOKEN));
-  if (path !== "/api/session" && path !== "/api/account/automatic/true")
+  if (
+    path !== "/api/session" &&
+    path !== "/api/account/automatic/true" &&
+    !(path === "/api/backups" && opts.method === "POST") &&
+    !path.endsWith("/verify")
+  )
     assert(opts.headers.Authorization !== "Bearer " + process.env.TEST_TOKEN);
   calls.push(path);
   return fetch(base + path, opts);
@@ -103,6 +108,48 @@ const view = (id) =>
     assert.equal($("risk").querySelectorAll("img").length, 0);
     assert.equal($("preview").querySelectorAll("img").length, 0);
     assert($("preview").textContent.includes("DEMO-1234"));
+    $("product").reset();
+    await until(() => !d.querySelector("#product input").readOnly);
+    const productField = (k) => d.querySelector("#product [name=" + k + "]");
+    productField("item_id").value = "900001";
+    productField("sku_id").value = "9901";
+    productField("title").value = "单一规格";
+    productField("unit_price").value = "8.50";
+    productField("max_qty").value = "2";
+    productField("max_qty").dispatchEvent(new w.Event("input"));
+    assert($("calcHint").textContent.includes("17.00"));
+    $("product").requestSubmit();
+    await until(() => $("productList").textContent.includes("9901"));
+    view("operations");
+    await until(() => $("backupList").textContent.includes("自动备份"));
+    $("demoSample").click();
+    $("analyze").click();
+    await until(() => $("sampleResult").textContent.includes("字段与规则相符"));
+    assert.equal($("sample").value, "");
+    $("backupNow").click();
+    await until(() => $("verifyModal").open);
+    d.querySelector("#verify input").value = process.env.TEST_TOKEN;
+    $("verify").requestSubmit();
+    await until(() => $("backupList").textContent.includes("手动备份"));
+    $("backupList").querySelector("button").click();
+    await until(() => $("verifyModal").open);
+    d.querySelector("#verify input").value = process.env.TEST_TOKEN;
+    $("verify").requestSubmit();
+    await until(() => $("backupHint").textContent.includes("校验通过"));
+    view("home");
+    await until(() => !$("simulate").hidden);
+    $("simulate").click();
+    d.querySelector("#event select").value = "900001:9901";
+    const qty = d.querySelector("#event input[name=quantity]");
+    qty.value = 2;
+    qty.dispatchEvent(new w.Event("input"));
+    const amount = d.querySelector("#event input[name=paid_amount]");
+    assert.equal(amount.value, "17.00");
+    amount.value = "16.99";
+    $("event").requestSubmit();
+    await until(() => $("orders").textContent.includes("人工处理"));
+    assert.equal($("stock").textContent, "5");
+    console.log("UI PASS SKU, total, underpayment, diagnostics and backup");
     view("replies");
     await until(() => $("replyList").textContent.includes("怎么发货"));
     $("tryReply").click();
@@ -150,6 +197,8 @@ const view = (id) =>
     await until(() => !$("products").hidden);
     d.querySelector("#product input[name=item_id]").value = "55522211";
     d.querySelector("#product input[name=title]").value = "授权码";
+    d.querySelector("#product input[name=unit_price]").value = "8.50";
+    d.querySelector("#product select[name=fee_unit]").value = "yuan";
     $("product").requestSubmit();
     await until(() => $("productList").textContent.includes("授权码"));
     view("settings");

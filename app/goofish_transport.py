@@ -7,7 +7,9 @@ import json
 import re
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from urllib.parse import unquote
 
 import aiohttp
@@ -58,6 +60,26 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def decode(payload):
+    def unique(items):
+        result = {}
+        for k, v in items:
+            if k in result:
+                raise ValueError("duplicate")
+            result[k] = v
+        return result
+
+    def invalid(v):
+        raise ValueError("invalid number")
+
+    return json.loads(
+        payload,
+        parse_float=lambda token: token if "e" in token.lower() else Decimal(token),
+        parse_constant=invalid,
+        object_pairs_hook=unique,
+    )
+
+
 class MTop:
     """Use the logged-in user's session. No password, challenge solving or relogin."""
 
@@ -66,12 +88,44 @@ class MTop:
             transport=transport, trust_env=False, follow_redirects=False, timeout=7
         )
         self.values = {}
+        self.trace = deque(maxlen=24)
 
     @property
     def cookie(self):
         return "; ".join(f"{k}={v}" for k, v in self.values.items())
 
     async def post(self, api, body):
+        stage = {
+            LOGIN: "账号校验",
+            SOLD: "已售列表",
+            IM_TOKEN: "私信授权",
+            CONSIGN: "发货确认",
+        }.get(api, "其他")
+        started = time.monotonic()
+        self.status = None
+        outcome = "未完成"
+        try:
+            obj = await self._post(api, body)
+            outcome = "业务响应通过"
+            return obj
+        except WebError as exc:
+            outcome = str(exc)
+            raise
+        except (Temporary, httpx.HTTPError):
+            outcome = "网络或上游暂时不可用"
+            raise
+        finally:
+            self.trace.append(
+                {
+                    "at": time.time(),
+                    "stage": stage,
+                    "http": self.status,
+                    "ms": int((time.monotonic() - started) * 1000),
+                    "outcome": outcome,
+                }
+            )
+
+    async def _post(self, api, body):
         if api not in (LOGIN, SOLD, IM_TOKEN, CONSIGN):
             raise WebError("不支持的操作")
         version = "5.0" if api == SOLD else "1.0"
@@ -114,6 +168,7 @@ class MTop:
                         "User-Agent": CLIENT,
                     },
                 ) as resp:
+                    self.status = resp.status_code
                     if resp.status_code in {408, 500, 502, 503, 504}:
                         raise Temporary()
                     if resp.status_code != 200:
@@ -123,14 +178,20 @@ class MTop:
                         payload.extend(chunk)
                         if len(payload) > 4_194_304:
                             raise WebError("接口响应过大，已暂停")
-                    result = json.loads(payload)
+                    result = decode(payload)
             except (
                 httpx.NetworkError,
                 httpx.TimeoutException,
                 httpx.RemoteProtocolError,
             ):
                 raise
-            except (ValueError, httpx.HTTPError, UnicodeError):
+            except (
+                ValueError,
+                httpx.HTTPError,
+                UnicodeError,
+                RecursionError,
+                OverflowError,
+            ):
                 raise WebError("平台响应未确认，请检查网络和登录状态") from None
             if not isinstance(result, dict) or result.get("api", api) != api:
                 raise WebError("平台接口标识不匹配")
