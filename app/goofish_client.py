@@ -148,14 +148,14 @@ class GoofishClient(XianyuClient):
         self.since = since
         self.baseline = baseline
 
-    async def sold_page(self, page):
+    async def sold_page(self, page, *, size=10):
         return await self.api.post(
             SOLD,
             {
                 "pageNumber": page,
                 "orderStatus": "ALL",
-                "offsetRow": (page - 1) * 10,
-                "rowsPerPage": 10,
+                "offsetRow": (page - 1) * size,
+                "rowsPerPage": size,
             },
         )
 
@@ -167,7 +167,9 @@ class GoofishClient(XianyuClient):
             res = await self.sold_page(page)
             try:
                 if page == 1 and needs_tail_check(res):
-                    tail = await self.sold_page(2)
+                    # The adjacent offset must follow the actual last item.
+                    # A fixed offset of ten can skip orders on a short first page.
+                    tail = await self.sold_page(2, size=len(res["items"]))
                     batch, more = read_page(res, page, second_page=tail)
                     zero_verified = True
                 else:
