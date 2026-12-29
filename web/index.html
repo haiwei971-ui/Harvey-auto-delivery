@@ -42,12 +42,14 @@
     </svg>
     <div id="toast" role="status" hidden></div>
     <div id="login" class="min-h-screen grid place-items-center px-5">
-      <form id="auth" class="panel w-full max-w-sm">
+      <form method="post" id="auth" class="panel w-full max-w-sm">
         <div class="brand">
           <svg><use href="#logo" /></svg>Harvey
         </div>
         <h1 class="mt-8">登录发货后台</h1>
-        <p>输入部署时设置的 ADMIN_TOKEN。刷新页面后需重新登录。</p>
+        <p>
+          输入部署时设置的 ADMIN_TOKEN。会话有效期 30 分钟，刷新后需重新登录。
+        </p>
         <label
           >管理员令牌<input
             name="token"
@@ -90,7 +92,9 @@
             <h1 id="heading">工作台</h1>
           </div>
           <div class="actions">
-            <span id="mode" class="tag"></span><button id="refresh">刷新</button
+            <span id="mode" class="tag"></span
+            ><button id="stopNow" class="danger" hidden>停止自动发货</button
+            ><button id="refresh">刷新</button
             ><button id="simulate" class="primary" hidden>＋ 模拟新订单</button>
           </div>
         </header>
@@ -118,9 +122,23 @@
             <div class="bar">
               <h2>发货与回复记录</h2>
               <div class="actions">
-                <button id="recent" class="active">最近 50 条</button
-                ><button id="waiting">待处理</button>
+                <button id="recent" class="active">全部</button
+                ><button id="waiting">待处理</button
+                ><button id="attention">需介入</button>
               </div>
+            </div>
+            <div class="tools">
+              <input
+                id="orderQuery"
+                type="search"
+                aria-label="搜索订单"
+                placeholder="搜索订单号、消息号或商品 ID"
+                maxlength="110"
+              />
+              <select id="orderStatus" aria-label="筛选状态">
+                <option value="all">全部状态</option>
+              </select>
+              <button id="resetQuery">清除筛选</button>
             </div>
             <div class="scroll">
               <table>
@@ -139,7 +157,7 @@
               </table>
             </div>
             <div id="pageJobs" class="actions mt-3" hidden>
-              <button id="prevJob">上一页</button
+              <small id="jobLabel"></small><button id="prevJob">上一页</button
               ><button id="nextJob">下一页</button>
             </div>
           </div>
@@ -164,10 +182,26 @@
           <div class="split">
             <div class="panel">
               <h2>商品列表</h2>
-              <p>停用后，新订单进入待绑定。网页直连在取码前复核商品规则，规则变更的订单转人工处理。</p>
+              <p>
+                停用后，新订单进入待绑定。网页直连在取码前复核商品规则，规则变更的订单转人工处理。
+              </p>
+              <div class="tools">
+                <input
+                  type="search"
+                  id="productQuery"
+                  aria-label="搜索商品"
+                  placeholder="搜索名称或商品 ID"
+                />
+                <select id="productFilter" aria-label="筛选商品">
+                  <option value="all">全部商品</option>
+                  <option value="low">库存告急</option>
+                  <option value="active">已启用</option>
+                  <option value="inactive">已停用</option>
+                </select>
+              </div>
               <div id="productList"></div>
             </div>
-            <form id="product" class="panel">
+            <form method="post" id="product" class="panel">
               <div class="bar">
                 <h2>编辑商品</h2>
                 <button type="reset">新商品</button>
@@ -211,6 +245,10 @@
               <p>
                 卡密模式请保留一个 {card} 占位符。固定内容可直接填写话术和链接。
               </p>
+              <div class="sample">
+                <small id="previewHint">买家将看到</small>
+                <div id="preview"></div>
+              </div>
               <div id="risk" role="status" hidden></div>
               <label class="check"
                 ><input type="checkbox" name="enabled" checked />启用商品</label
@@ -262,6 +300,9 @@
           </div>
         </section>
         <section id="replies" hidden>
+          <p id="replyHint" class="sample mb-5" hidden>
+            网页直连目前只处理订单。关键词回复仅在模拟或支持买家消息的网关中生效。
+          </p>
           <div class="split">
             <div class="panel">
               <div class="bar">
@@ -271,7 +312,7 @@
               <p>先精确，再包含。同类按创建顺序选第一条，忽略英文大小写。</p>
               <div id="replyList"></div>
             </div>
-            <form class="panel" id="reply">
+            <form method="post" class="panel" id="reply">
               <div class="bar">
                 <h2>编辑回复</h2>
                 <button type="reset">新规则</button>
@@ -306,7 +347,7 @@
         </section>
         <section id="settings" hidden>
           <div class="split">
-            <form id="prefs" class="panel">
+            <form method="post" id="prefs" class="panel">
               <h2>发送节奏</h2>
               <div class="pair">
                 <label
@@ -366,7 +407,7 @@
                 ><button id="test" type="button">测试已保存渠道</button>
               </div>
             </form>
-            <form class="panel" id="account">
+            <form method="post" class="panel" id="account">
               <h2>登录状态</h2>
               <p id="cookieHint"></p>
               <div id="webInfo" hidden>
@@ -375,6 +416,7 @@
                   <span id="webStatus" class="tag"></span>
                 </div>
                 <p id="webScan"></p>
+                <div id="readiness" class="sample"></div>
                 <div id="webOrders"></div>
                 <p id="imHint"></p>
                 <button id="imTest" type="button">仅检测私信连接</button>
@@ -392,7 +434,7 @@
                   开启前的订单、退款、数量异常及无法确认的订单请手动核查。停止后，待发队列将转为人工处理。
                 </p>
               </div>
-              <label
+              <label id="cookieLine"
                 >更新 Cookie<input
                   type="password"
                   name="cookie"
@@ -410,11 +452,49 @@
               </p>
             </form>
           </div>
+          <div class="panel mt-7">
+            <h2>近期操作</h2>
+            <p>
+              显示最近 15
+              条配置和库存操作的摘要。单笔发货记录请到工作台查看详情。
+            </p>
+            <div id="activity"></div>
+          </div>
         </section>
       </main>
     </div>
+    <dialog id="verifyModal" aria-labelledby="verifyTitle">
+      <form method="post" id="verify">
+        <div class="bar">
+          <h2 id="verifyTitle">确认敏感操作</h2>
+          <button type="button" data-close>取消</button>
+        </div>
+        <p id="verifyHint"></p>
+        <label
+          >管理员令牌<input
+            name="admin"
+            type="password"
+            autocomplete="off"
+            required
+            maxlength="256"
+            autofocus
+        /></label>
+        <button class="primary w-full">验证并继续</button>
+      </form>
+    </dialog>
+    <dialog id="detail" aria-labelledby="detailTitle">
+      <div class="bar">
+        <h2 id="detailTitle">订单详情</h2>
+        <button type="button" data-close>关闭</button>
+      </div>
+      <div id="identity"></div>
+      <div class="sample" id="guide"></div>
+      <div class="actions mt-3" id="jobActions"></div>
+      <h2 class="mt-7">最近处理记录</h2>
+      <div id="timeline"></div>
+    </dialog>
     <dialog id="modal">
-      <form id="event">
+      <form method="post" id="event">
         <div class="bar">
           <h2 id="eventTitle">模拟新订单</h2>
           <button type="button" data-close>关闭</button>
@@ -434,12 +514,18 @@
       </form>
     </dialog>
     <dialog id="importModal">
-      <form id="addCards">
+      <form method="post" id="addCards">
         <div class="bar">
           <h2>批量导入</h2>
           <button type="button" data-close>关闭</button>
         </div>
         <p id="importHint"></p>
+        <label
+          >可选，读取本地 UTF-8 文本文件<input
+            id="cardFile"
+            type="file"
+            accept=".txt,text/plain"
+        /></label>
         <label
           >每行一条，最多 2,000 条<textarea
             name="lines"
@@ -449,7 +535,7 @@
             spellcheck="false"
           ></textarea>
         </label>
-        <button class="primary w-full">确认导入</button>
+        <button class="primary w-full">检查重复并预览</button>
       </form>
     </dialog>
   </body>

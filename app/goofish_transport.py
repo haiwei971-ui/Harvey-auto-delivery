@@ -144,10 +144,14 @@ class MTop:
                 ):
                     self.values[change.name] = change.value
             if flags == {"SUCCESS"}:
-                if not isinstance(obj, dict) or obj.get("success") in (
-                    False,
-                    "false",
-                    0,
+                if (
+                    result.get("api") != api
+                    or not isinstance(obj, dict)
+                    or obj.get("error")
+                    or (
+                        "success" in obj
+                        and str(obj["success"]).lower() not in ("true", "1")
+                    )
                 ):
                     raise WebError("平台业务结果未确认")
                 return obj
@@ -227,7 +231,10 @@ class Chat:
                 if (
                     not isinstance(result, dict)
                     or result.get("error")
-                    or result.get("success") is False
+                    or (
+                        "success" in result
+                        and str(result["success"]).lower() not in ("true", "1")
+                    )
                 ):
                     raise WebError("私信回执异常")
                 return result
@@ -269,8 +276,8 @@ class Chat:
             not isinstance(cid, str)
             or not re.fullmatch(r"[0-9A-Za-z_-]{1,100}@goofish", cid)
             or {chat.get("pairFirst"), chat.get("pairSecond")} != set(pair)
-            or str(ext.get("itemId") or item) != item
-            or str(ext.get("orderId") or order) != order
+            or str(ext.get("itemId", "")) != item
+            or str(ext.get("orderId", "")) != order
         ):
             raise WebError("私信会话与买卖双方或订单不符")
         return cid
@@ -298,8 +305,10 @@ class Chat:
         ident = result.get("messageId")
         if (
             type(ident) not in (int, str)
-            or str(ident).strip() in ("", "0")
-            or result.get("cid", cid) != cid
-            or (sender is not None and str(sender).removesuffix("@goofish") != seller)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(ident))
+            or str(ident).lower() in {"0", "null", "none", "false", "undefined"}
+            or str(ident).startswith("-")
+            or result.get("cid") != cid
+            or str(sender).removesuffix("@goofish") != seller
         ):
             raise WebError("私信缺少可核实的消息编号或会话不符")

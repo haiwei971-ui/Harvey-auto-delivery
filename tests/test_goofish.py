@@ -16,9 +16,9 @@ import httpx
 from sqlalchemy import select
 
 from app.config import Config
-from app.database import Account, CardKey, OrderLog
+from app.database import Account, CardKey, OrderLog, stock
 from app.goofish_client import GoofishClient, eligible
-from app.goofish_transport import CONSIGN, IM_TOKEN, LOGIN, SOLD
+from app.goofish_transport import CONSIGN, IM_TOKEN, LOGIN, SOLD, Chat
 from app.main import create_app
 
 TEST_COOKIE = "unb=123456789; _m_h5_tk=test-only_001; session=fake-cookie"
@@ -67,6 +67,7 @@ class Platform:
             return httpx.Response(
                 200,
                 json={
+                    "api": api,
                     "ret": ["RGV587_ERROR::blocked"],
                     "data": {"url": "https://example.org/verify"},
                 },
@@ -91,6 +92,12 @@ class Platform:
             }
             if self.broken == "shape":
                 data = {"items": "wrong"}
+            if self.broken == "missing-items":
+                data = {"nextPage": False, "totalCount": 4}
+            if self.broken == "missing-api":
+                return httpx.Response(200, json={"ret": ["SUCCESS::ok"], "data": data})
+            if self.broken == "business-error":
+                data["success"] = "FALSE"
         elif api == IM_TOKEN:
             self.device = body["deviceId"]
             data = {"accessToken": "synthetic-im"}
@@ -101,6 +108,8 @@ class Platform:
                 raise httpx.ReadTimeout("synthetic")
             if self.broken != "unchanged":
                 self.rows[0]["orderStatus"] = 3
+                if self.broken != "contradiction":
+                    self.rows[0]["orderStatusMsg"] = "卖家已发货，等待买家确认收货"
             data = {}
         else:
             raise AssertionError("unexpected API")
@@ -129,6 +138,10 @@ class Platform:
                 pair["pairSecond"] = "118@goofish"
             if self.broken == "late-refund":
                 self.rows[0]["fastRefund"] = True
+            if self.broken == "missing-order":
+                pair["extension"].pop("orderId")
+            if self.broken == "missing-item":
+                pair["extension"].pop("itemId")
             body = {"singleChatConversation": pair}
         elif path == "/r/MessageSend/sendByReceiverScope":
             msg, people = request["body"]
@@ -156,6 +169,10 @@ class Platform:
                     "cid": msg["cid"],
                     "extension": {"senderUserId": "123456789"},
                 }
+            if self.broken == "missing-sender":
+                del body["extension"]
+            if self.broken == "missing-cid":
+                del body["cid"]
             if self.broken == "after-ack":
                 self.rows[0]["orderStatusMsg"] = "申请退款"
         else:
@@ -399,14 +416,21 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         await self.svc.step()
         await self.svc.step()
         self.assertEqual((await self.dash())["jobs"][0]["status"], state)
+        if not sends:
+            self.assertEqual((await self.dash())["stock"], 2)
+            self.assertIsNone(
+                (
+                    await self.c.get("/api/orders/detail", params={"order_id": ORDER})
+                ).json()["card_id"]
+            )
         self.assertEqual(len(self.remote.sent), sends)
         self.assertEqual(len(self.remote.consign), consigns)
 
     async def test_wrong_chat(self):
-        await self.verify_failure("recipient", "review", 0, 0)
+        await self.verify_failure("recipient", "held", 0, 0)
 
     async def test_refund_during_connect(self):
-        await self.verify_failure("late-refund", "review", 0, 0)
+        await self.verify_failure("late-refund", "held", 0, 0)
 
     async def test_unrelated_ack_does_not_count(self):
         await self.verify_failure("ack-lost", "review", 1, 0)
@@ -426,7 +450,9 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
     async def test_crash_after_im_never_resends(self):
         await self.enable()
         await self.enqueue()
-        await self.svc.claim()
+        job = await self.svc.candidate()
+        async with self.svc.web.prepare(job):
+            self.assertIsNotNone(await self.svc.claim(ORDER))
         async with self.svc.db.write() as s:
             (await s.get(OrderLog, ORDER)).status = "im_ack"
         await self.close()
@@ -435,3 +461,222 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         await self.svc.step()
         self.assertEqual((await self.dash())["jobs"][0]["status"], "im_only")
         self.assertFalse(self.remote.sent)
+
+    async def test_missing_chat_item(self):
+        await self.verify_failure("missing-item", "held", 0, 0)
+
+    async def test_missing_chat_order(self):
+        await self.verify_failure("missing-order", "held", 0, 0)
+
+    async def test_missing_im_sender_stays_unknown(self):
+        await self.verify_failure("missing-sender", "review", 1, 0)
+
+    async def test_missing_im_cid_stays_unknown(self):
+        await self.verify_failure("missing-cid", "review", 1, 0)
+
+    async def test_inconsistent_shipment_status(self):
+        await self.verify_failure("contradiction", "im_only", 1, 1)
+
+    async def test_recheck_only_reads_matching_order_never_resends(self):
+        await self.verify_failure("timeout", "im_only", 1, 1)
+        self.remote.broken = ""
+        self.assertTrue((await self.login())["online"])
+        self.remote.reads.clear()
+
+        async def check():
+            return await self.c.post("/api/orders/recheck", json={"order_id": ORDER})
+
+        row = sold(orderStatus=3, orderStatusMsg="已发货")
+        for rows in (
+            [],
+            [sold()],
+            [{**row, "buyerId": "8888"}],
+            [{**row, "auctionId": "8888"}],
+            [{**row, "inRefund": True}],
+            [{**row, "orderStatusMsg": "交易关闭"}],
+        ):
+            self.remote.rows = rows
+            self.assertEqual((await check()).json(), {"status": "im_only"})
+        self.remote.rows = [row]
+        self.assertEqual((await check()).json(), {"status": "sent"})
+        self.assertEqual((await check()).status_code, 409)
+        self.assertEqual(set(self.remote.reads), {SOLD})
+        self.assertEqual((len(self.remote.sent), len(self.remote.consign)), (1, 1))
+        self.assertEqual((await self.dash())["stock"], 1)
+
+    async def test_disarm_during_chat_preflight(self):
+        await self.enable()
+        await self.enqueue()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = Chat.conversation
+
+        async def delayed(chat, *args):
+            result = await original(chat, *args)
+            entered.set()
+            await release.wait()
+            return result
+
+        with patch.object(Chat, "conversation", delayed):
+            worker = asyncio.create_task(self.svc.step())
+            await asyncio.wait_for(entered.wait(), 5)
+            stop = asyncio.create_task(self.svc.set_automatic(False))
+            await asyncio.wait_for(self.svc.web.stopping.wait(), 5)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(stop, worker), 5)
+        d = await self.dash()
+        self.assertEqual((d["jobs"][0]["status"], d["stock"]), ("held", 2))
+        self.assertFalse(self.remote.sent or self.remote.consign or d["web"]["enabled"])
+
+    async def test_stop_after_private_message_blocks_consign(self):
+        await self.enable()
+        await self.enqueue()
+        deliver = Chat.deliver
+
+        async def halt(chat, *args):
+            await deliver(chat, *args)
+            self.svc.web.stopping.set()
+
+        with patch.object(Chat, "deliver", halt):
+            await self.svc.step()
+        self.assertEqual((await self.dash())["jobs"][0]["status"], "im_only")
+        self.assertEqual(len(self.remote.sent), 1)
+        self.assertFalse(self.remote.consign)
+
+    async def test_cannot_skip_chat_verification_by_claiming_directly(self):
+        await self.enable()
+        await self.enqueue()
+        self.assertIsNone(await self.svc.claim(ORDER))
+        self.assertIsNone(await self.svc.claim())
+        self.assertEqual((await self.dash())["stock"], 2)
+
+    async def test_invalidated_rule_stops_before_contact(self):
+        await self.enable()
+        await self.enqueue()
+        rule = (await self.c.get("/api/products/" + PRODUCT)).json()
+        result = await self.c.put("/api/products", json={**rule, "enabled": False})
+        self.assertEqual(result.status_code, 200)
+        self.remote.reads.clear()
+        await self.svc.step()
+        self.assertFalse(self.remote.reads or self.remote.sent)
+        d = await self.dash()
+        self.assertEqual((d["jobs"][0]["status"], d["stock"]), ("held", 2))
+
+    async def test_session_can_stop_but_cannot_arm(self):
+        await self.enable()
+        token = (await self.c.post("/api/session")).json()["token"]
+        h = {"Authorization": "Bearer " + token}
+        self.assertEqual(
+            (await self.c.post("/api/account/automatic/false", headers=h)).status_code,
+            200,
+        )
+        self.assertEqual(
+            (await self.c.post("/api/account/automatic/true", headers=h)).status_code,
+            403,
+        )
+        self.assertFalse((await self.dash())["web"]["enabled"])
+
+    async def test_conflicting_or_ambiguous_orders(self):
+        await self.enable()
+        cases = [
+            {"skuId": "100"},
+            {"skuInfo": {"color": "red"}},
+            {"isBargain": True},
+            {"orderStatusMsg": "未确认是否已付款"},
+            {"orderStatusMsg": "买家已付定金"},
+            {"orderStatusMsg": "已付款后等待核实"},
+            {"totalFee": "1e3"},
+            {"fastRefund": False, "refundStatus": "pending"},
+            {"createTime": int(time.time()) + 100},
+        ]
+        self.remote.rows = [sold(str(900 + i), **x) for i, x in enumerate(cases)]
+        await self.svc.poll()
+        d = await self.dash()
+        self.assertEqual(d["web"]["excluded"], len(cases))
+        self.assertTrue(all(row["excluded"] for row in d["web"]["recent"]))
+        self.assertFalse(d["jobs"])
+
+    async def test_identical_page_duplicates_stop_poll(self):
+        await self.enable()
+        r = sold()
+        self.remote.rows = [r, r]
+        await self.svc.poll()
+        d = await self.dash()
+        self.assertFalse(d["online"] or d["jobs"] or d["web"]["enabled"])
+
+    async def test_stop_inside_claim_rolls_back_stock_and_audit(self):
+        await self.enable()
+        await self.enqueue()
+
+        async def interrupt(s, item):
+            result = await stock(s, item)
+            if result == 1:
+                self.svc.web.stopping.set()
+            return result
+
+        with patch("app.delivery_service.stock", side_effect=interrupt):
+            await self.svc.step()
+        d = await self.dash()
+        self.assertEqual(
+            (d["stock"], d["jobs"][0]["status"], d["jobs"][0]["attempts"]),
+            (2, "held", 0),
+        )
+        detail = (
+            await self.c.get("/api/orders/detail", params={"order_id": ORDER})
+        ).json()
+        self.assertNotIn("card.bound", [e["action"] for e in detail["history"]])
+        self.assertFalse(self.remote.sent or self.remote.consign)
+
+    async def test_session_cannot_edit_running_delivery_template(self):
+        await self.enable()
+        token = (await self.c.post("/api/session")).json()["token"]
+        headers = {"Authorization": "Bearer " + token}
+        rule = (await self.c.get("/api/products/" + PRODUCT, headers=headers)).json()
+        r = await self.c.put(
+            "/api/products", headers=headers, json={**rule, "template": "wrong {card}"}
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual((await self.c.get("/api/products/" + PRODUCT)).json(), rule)
+
+    async def test_old_queued_order_held_after_disarm_enable_and_restart(self):
+        await self.enable()
+        await self.enqueue()
+        self.assertTrue(await self.svc.set_automatic(False))
+        self.assertTrue(await self.svc.set_automatic(True))
+        await self.close()
+        await self.start()
+        await self.svc.poll()
+        await self.svc.step()
+        d = await self.dash()
+        self.assertEqual((d["stock"], d["jobs"][0]["status"]), (2, "held"))
+        self.assertFalse(self.remote.sent or self.remote.consign)
+
+    async def test_ambiguous_list_or_business_rejection_cannot_start_listening(self):
+        for broken in ("missing-items", "missing-api", "business-error"):
+            self.remote.broken = broken
+            self.assertFalse((await self.login())["online"], broken)
+            self.assertFalse((await self.dash())["settings"]["cookie"], broken)
+        self.assertFalse(self.remote.sent or self.remote.consign)
+
+    async def test_clear_session_during_verification_never_sends(self):
+        await self.enable()
+        await self.enqueue()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.svc.web.scan
+
+        async def delayed():
+            entered.set()
+            await release.wait()
+            return await original()
+
+        with patch.object(self.svc.web, "scan", delayed):
+            worker = asyncio.create_task(self.svc.step())
+            await asyncio.wait_for(entered.wait(), 5)
+            clear = asyncio.create_task(self.login(""))
+            await asyncio.wait_for(self.svc.web.stopping.wait(), 5)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(clear, worker), 5)
+        d = await self.dash()
+        self.assertEqual((d["jobs"][0]["status"], d["stock"]), ("held", 2))
+        self.assertFalse(
+            d["settings"]["cookie"] or self.remote.sent or self.remote.consign
+        )

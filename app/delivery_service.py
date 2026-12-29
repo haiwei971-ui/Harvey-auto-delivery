@@ -13,12 +13,14 @@ from .database import (
     AutoReplyRule,
     CardKey,
     Database,
+    History,
     Notice,
     OrderLog,
     ProductRule,
+    record,
     stock,
 )
-from .goofish_client import GoofishClient, Hold
+from .goofish_client import GoofishClient, Hold, shipped
 from .goofish_transport import WebError
 from .notifier import notify
 from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
@@ -43,6 +45,7 @@ class DeliveryService:
         self.generation = 0
         self.control = asyncio.Lock()
         self.dispatch = asyncio.Lock()
+        self.notification_lock = asyncio.Lock()
         self.tasks = []
         self.logger = logging.Logger("delivery")
         handler = RotatingFileHandler(
@@ -104,6 +107,8 @@ class DeliveryService:
                 await note(s, "任务暂停 · " + reason)
 
     async def probe(self, refresh=False, cookie=None, blocked=None):
+        if self.web and refresh and cookie == "":
+            self.web.stopping.set()
         async with self.control:
             if not self.online and not refresh:
                 return
@@ -154,13 +159,30 @@ class DeliveryService:
                     self.reason = "模拟在线" if self.db.config.mock else "网关在线"
 
     async def set_automatic(self, enabled: bool | None):
+        if self.web and enabled is False:
+            # Visible to a worker waiting for the remote chat before this call
+            # gets the control lock. A submitted write cannot be unsent.
+            self.web.stopping.set()
+        return await self._set_automatic(enabled)
+
+    async def _set_automatic(self, enabled):
         async with self.control:
             if not self.web or (enabled is not False and not self.online):
                 return False
+            if enabled:
+                async with self.db.session() as s:
+                    if not await s.scalar(
+                        select(ProductRule.item_id)
+                        .where(ProductRule.enabled.is_(True))
+                        .limit(1)
+                    ):
+                        return False
             try:
                 if enabled is None:
                     await asyncio.wait_for(self.web.check_im(), 20)
                     return True
+                if enabled and not self.web.since:
+                    self.web.stopping.clear()
                 await asyncio.wait_for(self.web.toggle(enabled), 40)
             except WebError as exc:
                 await self.pause(str(exc))
@@ -223,7 +245,16 @@ class DeliveryService:
         old = await s.get(OrderLog, key)
         if old:
             if (old.item_id, old.buyer_id) != (evt.item_id, evt.buyer_id):
-                await note(s, "重复事件的商品或买家不一致，已拦截，请核对")
+                if old.status in {"queued", "unmapped", "empty"}:
+                    old.status = "held"
+                # Do not turn repeated polls into a stream of identical alerts.
+                if not await s.scalar(
+                    select(History.id)
+                    .where(History.order_id == key, History.action == "conflict")
+                    .limit(1)
+                ):
+                    record(s, "conflict", order=key, item=old.item_id)
+                    await note(s, "重复事件的商品或买家不一致，已拦截，请核对")
                 return "conflict"
             return "duplicate"
         account = await s.get(Account, 1)
@@ -276,29 +307,60 @@ class DeliveryService:
         await s.flush()
         return state
 
+    async def next_ready(self, s, now):
+        query = select(OrderLog).where(OrderLog.due <= now)
+        queued = await s.scalar(
+            query.where(OrderLog.status == "queued")
+            .order_by(OrderLog.due, OrderLog.created_at, OrderLog.order_id)
+            .limit(1)
+        )
+        if queued:
+            return queued
+        # A replenished job may have been held before it could consume a key.
+        # Let the next waiting job use spare stock even without a second import.
+        return await s.scalar(
+            query.where(
+                OrderLog.status == "empty",
+                select(CardKey.id)
+                .where(CardKey.item_id == OrderLog.item_id, CardKey.status == "unused")
+                .exists(),
+            )
+            .order_by(OrderLog.created_at, OrderLog.order_id)
+            .limit(1)
+        )
+
+    @staticmethod
+    def rule_matches(db, product, job):
+        return (
+            product
+            and product.enabled
+            and product.mode == job.mode
+            and db.open(product.template) == db.open(job.body)
+        )
+
     async def claim(self, expected=None):
         async with self.db.write() as s:
             now = time.time()
             a = await s.get(Account, 1)
             if a.last_attempt + a.interval > now:
                 return
-            job = await s.scalar(
-                select(OrderLog)
-                .where(OrderLog.status == "queued", OrderLog.due <= now)
-                .order_by(OrderLog.due, OrderLog.created_at)
-                .limit(1)
-            )
+            job = await self.next_ready(s, now)
             if not job or (expected and job.order_id != expected):
                 return
             if self.web:
-                product = await s.get(ProductRule, job.item_id)
                 if (
-                    not product
-                    or not product.enabled
-                    or product.mode != job.mode
-                    or self.db.open(product.template) != self.db.open(job.body)
+                    self.web.stopping.is_set()
+                    or not self.web.since
+                    or expected != job.order_id
+                    or not self.web.prepared
+                    or self.web.prepared[:3]
+                    != (job.order_id, job.item_id, job.buyer_id)
                 ):
+                    return
+                product = await s.get(ProductRule, job.item_id)
+                if not self.rule_matches(self.db, product, job):
                     job.status = "held"
+                    record(s, "rule.changed", order=job.order_id, item=job.item_id)
                     await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
                     return
             body = self.db.open(job.body)
@@ -327,6 +389,7 @@ class DeliveryService:
                         job.buyer_id,
                         now,
                     )
+                    record(s, "card.bound", order=job.order_id, item=job.item_id)
                     await s.flush()
                     left = await stock(s, job.item_id)
                     if left < rule.threshold and not rule.low:
@@ -341,6 +404,10 @@ class DeliveryService:
             job.status = "sending"
             job.attempts += 1
             a.last_attempt = time.time()
+            if self.web:
+                await s.flush()
+                if self.web.stopping.is_set():
+                    raise Hold()  # roll back the key, audit entry and low-stock alert together
             return job, self.db.open(a.cookie), body
 
     async def candidate(self):
@@ -349,13 +416,15 @@ class DeliveryService:
             account = await s.get(Account, 1)
             if time.time() < account.last_attempt + account.interval:
                 return
-            job = await s.scalar(
-                select(OrderLog)
-                .where(OrderLog.status == "queued", OrderLog.due <= time.time())
-                .order_by(OrderLog.due, OrderLog.created_at)
-                .limit(1)
-            )
+            job = await self.next_ready(s, time.time())
+            if job:
+                matches = self.rule_matches(
+                    self.db, await s.get(ProductRule, job.item_id), job
+                )
         if not job:
+            return
+        if not matches:
+            await self.hold_before_send(job, "rule.changed")
             return
         try:
             await asyncio.wait_for(
@@ -364,8 +433,9 @@ class DeliveryService:
         except Hold:
             async with self.db.write() as s:
                 row = await s.get(OrderLog, job.order_id)
-                if row.status == "queued":
+                if row.status in {"queued", "empty"}:
                     row.status = "held"
+                    record(s, "order.mismatch", order=row.order_id, item=row.item_id)
                     await note(s, f"商品 {job.item_id} 订单复核不通过，未分配卡密")
             return
         except WebError as exc:
@@ -374,22 +444,90 @@ class DeliveryService:
         except Exception:
             await self.pause("发货前读取订单失败，已停止取码")
             return
-        return job.order_id
+        return job
+
+    async def hold_before_send(self, job, reason="preflight.failed"):
+        async with self.db.write() as s:
+            row = await s.get(OrderLog, job.order_id)
+            if row and row.status in {"queued", "empty"}:
+                row.status = "held"
+                record(s, reason, order=row.order_id, item=row.item_id)
+                await note(s, f"商品 {row.item_id} 规则、会话或订单核验未通过，未发货")
 
     async def step(self):
         async with self.dispatch, self.control:
             if not self.online:
                 return
-            expected = None
-            if self.web:
-                if not self.web.since:
-                    return
-                expected = await self.candidate()
-                if not expected:
-                    return
-            claimed = await self.claim(expected)
-            if claimed:
-                return await self.finish(claimed, self.generation)
+            if not self.web:
+                claimed = await self.claim()
+                if claimed:
+                    return await self.finish(claimed, self.generation)
+                return
+            if not self.web.since or self.web.stopping.is_set():
+                return
+            job = await self.candidate()
+            if not job:
+                return
+            # A stock-out must not open a chat. The check and transition are atomic.
+            if job.mode == "card":
+                async with self.db.write() as s:
+                    if not await stock(s, job.item_id):
+                        row = await s.get(OrderLog, job.order_id)
+                        if row.status in {"queued", "empty"}:
+                            row.status = "empty"
+                            await note(s, f"商品 {job.item_id} 已缺货，补货后自动继续")
+                        return
+            if self.web.stopping.is_set():
+                return
+            try:
+                async with self.web.prepare(job):
+                    claimed = await self.claim(job.order_id)
+                    if claimed:
+                        return await self.finish(claimed, self.generation)
+            except Hold:
+                await self.hold_before_send(job)
+            except Exception as exc:
+                await self.hold_before_send(job)
+                await self.pause(
+                    str(exc)
+                    if isinstance(exc, WebError)
+                    else "发货检查异常，请核对订单和连接"
+                )
+
+    async def reconcile(self, order_id):
+        """Only read seller state for an acknowledged IM. Never send or consign."""
+        async with self.control:
+            if not self.web or not self.online:
+                return "offline"
+            async with self.db.session() as s:
+                job = await s.get(OrderLog, order_id)
+                if not job or job.status != "im_only":
+                    return "ineligible"
+            try:
+                rows = await asyncio.wait_for(self.web.scan(), 30)
+                await self.web.persist()
+            except Exception as exc:
+                await self.pause(
+                    str(exc) if isinstance(exc, WebError) else "平台订单复查未完成"
+                )
+                return "offline"
+            matched = shipped(
+                rows.get(order_id), self.web.seller, order_id, job.item_id, job.buyer_id
+            )
+            async with self.db.write() as s:
+                current = await s.get(OrderLog, order_id)
+                if current.status != "im_only":
+                    return "ineligible"
+                record(
+                    s,
+                    "check.matched" if matched else "check.pending",
+                    order=order_id,
+                    item=job.item_id,
+                )
+                if matched:
+                    current.status = "sent"
+                    current.finished_at = time.time()
+            return "sent" if matched else "im_only"
 
     async def finish(self, claimed, version):
         job, cookie, body = claimed
@@ -449,6 +587,10 @@ class DeliveryService:
                 await asyncio.sleep(0.1 * 2**attempt)
 
     async def push(self):
+        async with self.notification_lock:
+            return await self.push_one()
+
+    async def push_one(self):
         async with self.db.session() as s:
             n = await s.scalar(
                 select(Notice)

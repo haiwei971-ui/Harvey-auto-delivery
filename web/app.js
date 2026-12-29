@@ -53,7 +53,14 @@ let token = "",
   timer,
   jobPage = 0,
   cardPage = 0,
-  waiting = false,
+  scope = "all",
+  jobsSerial = 0,
+  cardsSerial = 0,
+  productSerial = 0,
+  productRevision = "new",
+  dirtyPrefs = false,
+  expireTimer,
+  searchTimer,
   kind = "paid",
   sequence = 0;
 function toast(message, error = false) {
@@ -65,18 +72,25 @@ function toast(message, error = false) {
   clearTimeout(timer);
   timer = setTimeout(() => show("toast", false), 3600);
 }
-async function api(path, method = "GET", payload, download = false) {
+async function api(
+  path,
+  method = "GET",
+  payload,
+  download = false,
+  credential = token,
+) {
   const response = await fetch("/api/" + path, {
     method,
     cache: "no-store",
     headers: {
-      Authorization: "Bearer " + token,
+      Authorization: "Bearer " + credential,
       "Content-Type": "application/json",
     },
     body: payload === undefined ? undefined : JSON.stringify(payload),
   });
   if (!response.ok) {
-    if (response.status === 401 && state) location.reload();
+    if (response.status === 401 && state && credential === token)
+      location.reload();
     const err = await response.json().catch(() => ({}));
     throw new Error(err.detail || "请求失败，状态码 " + response.status);
   }
@@ -88,12 +102,15 @@ function bind(el, fn, type = "click") {
     if (type === "submit") e.preventDefault();
     const button =
       type === "submit" ? e.submitter : type === "click" ? el : null;
+    if (el.dataset.busy) return;
+    el.dataset.busy = "yes";
     if (button) button.disabled = true;
     try {
       await fn(e);
     } catch (err) {
       toast(err.message || "网络异常", true);
     } finally {
+      delete el.dataset.busy;
       if (
         button &&
         !["previous", "next", "prevJob", "nextJob"].includes(button.id)
@@ -188,6 +205,14 @@ function dashboard() {
     "shortage",
     pools.filter((p) => p.stock < p.threshold).length + " 个商品低于阈值",
   );
+  show("stopNow", !!d.web?.enabled);
+  show("replyHint", !!d.web);
+  show("cookieLine", !d.mock);
+  show("clear", !d.mock || d.settings.cookie);
+  text("attention", "需介入 " + d.attention);
+  $("attention").classList.toggle("hot", d.attention > 0);
+  $("activity").replaceChildren(...d.activity.map(historyRow));
+  if (!d.activity.length) text("activity", "暂无操作记录");
   if (d.web) renderWeb();
   show("banner", !d.online || d.mock || d.web);
   text(
@@ -207,13 +232,16 @@ function dashboard() {
         : "模拟环境 · 不连接闲鱼。点击“模拟新订单”即可体验一单一码，请勿录入真实凭据。",
   );
   $("stockList").replaceChildren(
-    ...pools.map((p) =>
-      row(
-        p.title,
-        p.item_id + " · 阈值 " + p.threshold,
-        tag(p.stock + " 张", p.stock < p.threshold ? "warn" : "good"),
+    ...pools
+      .sort((a, b) => a.stock - a.threshold - (b.stock - b.threshold))
+      .map((p) =>
+        row(
+          p.title,
+          p.item_id + " · 阈值 " + p.threshold,
+          tag(p.stock + " 张", p.stock < p.threshold ? "warn" : "good"),
+          button("补货", () => goCards(p.item_id)),
+        ),
       ),
-    ),
   );
   if (!pools.length) text("stockList", "尚未添加卡密商品");
   $("alerts").replaceChildren(
@@ -223,39 +251,166 @@ function dashboard() {
   );
   if (!d.notices.length) text("alerts", "暂无通知");
 }
-async function jobs() {
-  const list = waiting
-    ? await api("pending?offset=" + jobPage * 50)
-    : state.jobs;
-  $("waiting").classList.toggle("active", waiting);
-  $("recent").classList.toggle("active", !waiting);
-  show("pageJobs", waiting);
+const actionNames = {
+  "web.enabled": "已开启自动发货",
+  "web.stopped": "已停止自动发货",
+  "product.saved": "已保存商品",
+  "product.disabled": "已停用商品",
+  "cards.import": "导入卡密",
+  "cards.export.all": "请求导出全部卡密",
+  "cards.export.unused": "请求导出未用卡密",
+  "cards.export.used": "请求导出已用卡密",
+  "reply.saved": "已保存回复规则",
+  "reply.removed": "已移除回复规则",
+  "settings.saved": "已保存系统设置",
+  "account.checked": "已验证登录信息",
+  "account.failed": "账号验证失败",
+  "account.cleared": "已清除登录信息",
+  "manual.confirm": "人工核对归档",
+  "manual.bind": "人工绑定规则",
+  "preflight.failed": "会话或二次验单失败",
+  "card.bound": "卡密已绑定",
+  conflict: "订单的商品或买家信息冲突",
+  "order.mismatch": "订单状态或身份不符",
+  "rule.changed": "商品规则已变更",
+  "check.pending": "平台状态仍待核实",
+  "check.matched": "已核实平台发货",
+};
+function historyRow(e) {
+  const label = e.action.startsWith("job.")
+    ? statuses[e.action.slice(4)]
+    : actionNames[e.action];
+  return row(
+    (label || e.action) + (e.count ? " · " + e.count + " 条" : ""),
+    fmt(e.at) + (e.item_id ? " · 商品 " + e.item_id : ""),
+  );
+}
+const guides = {
+  queued: "正在等待延时、速率限制或账号恢复。无需手动补发。",
+  sending: "正在发送，结果未定。请勿手动重发。",
+  im_ack: "私信已受理，正在核对平台订单。请勿重发。",
+  review:
+    "发送结果不确定。先检查买家会话和平台订单。已绑定的卡密不会归还库存。",
+  im_only:
+    "私信已受理，请勿重发。可以只读取已售订单核实发货结果。若仍未发货或查不到，请在闲鱼核对处理。",
+  held: "已拦截，自动流程已停止。请在平台核对买家、商品、付款及退款状态，处理完再归档。",
+  confirmed: "已由管理员归档，不会自动重发。",
+  empty: "库存不足。补货后按新增数量唤醒等待订单，发货前仍会复核直连订单。",
+  unmapped:
+    "请先到商品页创建或启用相同商品 ID 的规则，再确认绑定。绑定将使该订单进入发货队列。",
+  sent: "已完成当前交付流程，系统不会再次发送。",
+};
+async function detail(orderId) {
+  const j = await api("orders/detail?order_id=" + encodeURIComponent(orderId));
+  const box = $("detail");
+  $("identity").replaceChildren(
+    row(
+      j.order_id,
+      "商品 " + j.item_id + " · 买家 " + j.buyer_id,
+      status(j.status),
+    ),
+    row(
+      modes[j.mode] + (j.card_id ? " · 卡密 #" + j.card_id : ""),
+      "收单 " + fmt(j.created_at) + " · 已尝试 " + j.attempts + " 次",
+    ),
+  );
+  text("guide", guides[j.status] || "请核对平台记录");
+  $("timeline").replaceChildren(...j.history.map(historyRow));
+  if (!j.history.length) text("timeline", "这笔订单暂无处理记录");
+  const actions = $("jobActions");
+  actions.replaceChildren();
+  if (state.web && j.status === "im_only") {
+    actions.append(
+      button("只读核对平台发货", async () => {
+        const r = await api("orders/recheck", "POST", { order_id: orderId });
+        await refresh();
+        if (box.open) {
+          await detail(orderId);
+          toast(
+            r.status === "sent" ? "平台已确认发货" : "仍待核实，未重新发送",
+          );
+        }
+      }),
+    );
+  }
+  if (j.status === "empty")
+    actions.append(
+      button("前往补货", () => {
+        box.close();
+        return goCards(j.item_id);
+      }),
+    );
+  if (["review", "unmapped", "im_only", "held"].includes(j.status)) {
+    const link = j.status === "unmapped";
+    actions.append(
+      button(link ? "绑定并发货" : "核对后归档", async () => {
+        if (
+          !confirm(
+            (link
+              ? "按当前规则发送此订单？"
+              : "已在平台核实送达或手动处理完毕？归档不会再次发送。") +
+              "\n" +
+              orderId,
+          )
+        )
+          return;
+        await api("resolve", "POST", {
+          order_id: orderId,
+          action: link ? "bind" : "confirm",
+        });
+        box.close();
+        await refresh();
+        toast(link ? "已绑定，等待发送" : "已归档");
+      }),
+    );
+  }
+  if (!box.open) box.showModal();
+}
+for (const s of [
+  "queued",
+  "sending",
+  "im_ack",
+  "im_only",
+  "empty",
+  "held",
+  "review",
+  "unmapped",
+  "confirmed",
+  "sent",
+])
+  $("orderStatus").append(new Option(statuses[s], s));
+async function jobs(snapshot = null) {
+  const seq = ++jobsSerial;
+  const query = new URLSearchParams({
+    scope,
+    q: $("orderQuery").value.trim(),
+    status: $("orderStatus").value,
+    offset: String(jobPage * 50),
+  });
+  const res =
+    snapshot &&
+    scope === "all" &&
+    !jobPage &&
+    !query.get("q") &&
+    query.get("status") === "all"
+      ? snapshot
+      : await api("orders?" + query);
+  if (seq !== jobsSerial || view !== "home") return;
+  for (const [id, k] of [
+    ["recent", "all"],
+    ["waiting", "pending"],
+    ["attention", "attention"],
+  ]) {
+    $(id).classList.toggle("active", scope === k);
+    $(id).setAttribute("aria-pressed", String(scope === k));
+  }
+  show("pageJobs", jobPage > 0 || res.has_more);
+  text("jobLabel", "第 " + (jobPage + 1) + " 页");
   $("prevJob").disabled = !jobPage;
-  $("nextJob").disabled = list.length < 50;
+  $("nextJob").disabled = !res.has_more;
   table(
     "orders",
-    list.map((j) => {
-      let action = "—";
-      if (["review", "unmapped", "im_only", "held"].includes(j.status)) {
-        const bindRule = j.status === "unmapped";
-        action = button(bindRule ? "绑定并发货" : "核对后归档", async () => {
-          if (
-            !confirm(
-              (bindRule
-                ? "按当前商品规则发送此订单？"
-                : "已在平台核实送达或手动处理完毕？此操作不会再次发送。") +
-                "\n" +
-                j.order_id,
-            )
-          )
-            return;
-          await api("resolve", "POST", {
-            order_id: j.order_id,
-            action: bindRule ? "bind" : "confirm",
-          });
-          await refresh();
-        });
-      }
+    res.jobs.map((j) => {
       const delay = Math.ceil(j.due - Date.now() / 1000);
       const badge =
         j.status === "queued" && delay > 0
@@ -268,13 +423,15 @@ async function jobs() {
         modes[j.mode],
         String(j.attempts),
         badge,
-        action,
+        button("详情", () => detail(j.order_id)),
       ];
     }),
-    waiting
-      ? "暂无待处理记录"
-      : "还没有记录" +
-          (state.mock ? "，点击右上方的“模拟新订单”开始测试。" : "。"),
+    scope === "all" &&
+      !$("orderQuery").value &&
+      $("orderStatus").value === "all" &&
+      state.mock
+      ? "暂无记录，点击“模拟新订单”开始测试。"
+      : "没有符合当前条件的记录",
   );
 }
 async function refresh(full = false) {
@@ -283,7 +440,7 @@ async function refresh(full = false) {
   if (serial !== sequence) return;
   state = d;
   dashboard();
-  if (view === "home") await jobs();
+  if (view === "home") await jobs(d);
   if (full) {
     if (view === "products") products();
     if (view === "cards") {
@@ -295,47 +452,120 @@ async function refresh(full = false) {
   }
 }
 form("auth", async () => {
-  token = value("auth", "token");
-  await refresh(true);
+  const admin = value("auth", "token");
   $("auth").reset();
+  const session = await api("session", "POST", undefined, false, admin);
+  token = session.token;
+  clearTimeout(expireTimer);
+  expireTimer = setTimeout(() => location.reload(), session.expires_in * 1000);
+  await refresh(true);
   show("login", false);
   show("console", true);
 });
-bind("logout", () => {
-  token = "";
-  location.reload();
+bind("logout", async () => {
+  try {
+    await api("session", "DELETE");
+  } finally {
+    token = "";
+    location.reload();
+  }
 });
+function verifyAdmin(reason) {
+  const modal = $("verifyModal"),
+    form = $("verify");
+  text("verifyHint", reason);
+  form.reset();
+  return new Promise((resolve) => {
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const master = value("verify", "admin");
+      form.reset();
+      resolve(master);
+      modal.close();
+    };
+    modal.addEventListener(
+      "close",
+      () => {
+        form.onsubmit = null;
+        form.reset();
+        resolve("");
+      },
+      { once: true },
+    );
+    modal.showModal();
+  });
+}
 bind("refresh", () => refresh(true));
-document.querySelectorAll("[data-view]").forEach((el) =>
-  bind(el, async () => {
-    view = el.dataset.view;
-    document
-      .querySelectorAll("section")
-      .forEach((s) => (s.hidden = s.id !== view));
-    document.querySelectorAll("nav button").forEach((b) => {
-      b.classList.toggle("active", b.dataset.view === view);
-      if (b.dataset.view === view) text("heading", b.textContent);
-    });
-    await refresh(true);
-  }),
+async function navigate(target) {
+  view = target;
+  document
+    .querySelectorAll("section")
+    .forEach((s) => (s.hidden = s.id !== view));
+  document.querySelectorAll("nav button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view);
+    if (b.dataset.view === view) text("heading", b.textContent);
+  });
+  await refresh(true);
+}
+document
+  .querySelectorAll("[data-view]")
+  .forEach((el) => bind(el, () => navigate(el.dataset.view)));
+async function goCards(item) {
+  options($("pool"), state.products);
+  $("pool").value = item;
+  cardPage = 0;
+  $("filter").value = "all";
+  await navigate("cards");
+  if (view === "cards" && $("pool").value === item && !$("import").disabled)
+    $("import").click();
+}
+for (const [id, k] of [
+  ["recent", "all"],
+  ["waiting", "pending"],
+  ["attention", "attention"],
+  ["resetQuery", "all"],
+])
+  bind(id, () => {
+    scope = k;
+    jobPage = 0;
+    $("orderStatus").value = "all";
+    if (id === "resetQuery") $("orderQuery").value = "";
+    return jobs();
+  });
+bind(
+  "orderStatus",
+  () => {
+    jobPage = 0;
+    scope = "all";
+    return jobs();
+  },
+  "change",
 );
-bind("waiting", () => {
-  waiting = true;
+$("orderQuery").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  jobsSerial++;
   jobPage = 0;
-  return jobs();
+  searchTimer = setTimeout(
+    () => jobs().catch((e) => toast(e.message, true)),
+    250,
+  );
 });
-bind("recent", () => {
-  waiting = false;
-  return jobs();
-});
-bind("prevJob", () => {
-  jobPage--;
-  return jobs();
-});
-bind("nextJob", () => {
-  jobPage++;
-  return jobs();
-});
+for (const [id, step] of [
+  ["prevJob", -1],
+  ["nextJob", 1],
+]) {
+  bind(id, async () => {
+    const before = jobPage;
+    jobPage = Math.max(0, jobPage + step);
+    try {
+      await jobs();
+    } catch (err) {
+      jobPage = before;
+      $(id).disabled = false;
+      throw err;
+    }
+  });
+}
 function simulate(type) {
   kind = type;
   $("event").reset();
@@ -382,6 +612,21 @@ function fill(id, record) {
   }
 }
 function risk() {
+  const raw = value("product", "template"),
+    card = value("product", "mode") === "card";
+  const valid = raw.split("{card}").length === (card ? 2 : 1);
+  text(
+    "previewHint",
+    valid
+      ? "买家将看到 · 仅示例"
+      : card
+        ? "卡密模板须包含一个 {card}"
+        : "固定内容不能包含 {card}",
+  );
+  text("preview", raw.replaceAll("{card}", "DEMO-1234") || "请填写发货模板");
+  field("product", "template").setCustomValidity(
+    valid ? "" : $("previewHint").textContent,
+  );
   const box = $("risk"),
     parts = field("product", "template").value.split(
       /(微信|QQ|加群|私下交易)/gi,
@@ -392,24 +637,51 @@ function risk() {
   return !box.hidden;
 }
 bind(field("product", "template"), risk, "input");
+field("product", "mode").addEventListener("change", () => {
+  const el = field("product", "template"),
+    card = value("product", "mode") === "card";
+  if (!card && el.value === el.defaultValue) el.value = "";
+  if (card && !el.value) el.value = el.defaultValue;
+  risk();
+});
+risk();
 bind(
   "product",
   () => {
     field("product", "item_id").readOnly = false;
+    productRevision = "new";
+    productSerial++;
+    queueMicrotask(risk);
     show("risk", false);
   },
   "reset",
 );
 function products() {
   const list = $("productList");
+  const term = $("productQuery").value.trim().toLowerCase(),
+    kind = $("productFilter").value;
+  const matches = state.products.filter(
+    (p) =>
+      (p.item_id + " " + p.title).toLowerCase().includes(term) &&
+      (kind === "all" ||
+        (kind === "low" && p.mode === "card" && p.stock < p.threshold) ||
+        (kind === "active" && p.enabled) ||
+        (kind === "inactive" && !p.enabled)),
+  );
   list.replaceChildren(
-    ...state.products.map((p) =>
+    ...matches.map((p) =>
       row(
         p.title,
-        p.item_id + " · " + modes[p.mode],
+        p.item_id +
+          " · " +
+          modes[p.mode] +
+          (p.mode === "card" ? " · 剩 " + p.stock + " 张" : ""),
         tag(p.enabled ? "启用" : "停用", p.enabled ? "good" : ""),
         button("编辑", async () => {
+          const seq = ++productSerial;
           const info = await api("products/" + p.item_id);
+          if (seq !== productSerial) return;
+          productRevision = info.revision;
           fill("product", { ...p, ...info });
           field("product", "item_id").readOnly = true;
           risk();
@@ -417,19 +689,27 @@ function products() {
       ),
     ),
   );
-  if (!state.products.length) list.textContent = "请先添加商品";
+  if (!matches.length)
+    list.textContent = state.products.length
+      ? "未找到相关商品"
+      : "请先添加商品";
 }
+$("productQuery").addEventListener("input", products);
+$("productFilter").addEventListener("change", products);
 form("product", async () => {
   const p = data("product");
   p.enabled = field("product", "enabled").checked;
-  if (
-    !field("product", "item_id").readOnly &&
-    state.products.some((x) => x.item_id === p.item_id) &&
-    !confirm("该商品 ID 已存在，覆盖原规则？")
-  )
-    return;
+  p.revision = productRevision;
   if (risk() && !confirm("模板中存在高风险引流词，确认保存？")) return;
-  await api("products", "PUT", p);
+  const auth = state.web?.enabled
+    ? await verifyAdmin(
+        "正在自动发货，确认修改商品 " +
+          p.item_id +
+          " ？排队中的直连订单会复核规则。",
+      )
+    : token;
+  if (!auth) return;
+  await api("products", "PUT", p, false, auth);
   $("product").reset();
   await refresh(true);
   toast("商品已保存");
@@ -440,23 +720,27 @@ const cardParams = () =>
   "&status=" +
   $("filter").value;
 async function cards() {
-  const item = $("pool").value,
+  const seq = ++cardsSerial,
+    item = $("pool").value,
     rows = item
-      ? await api("cards?" + cardParams() + "&offset=" + cardPage * 50)
+      ? await api("cards?" + cardParams() + "&limit=51&offset=" + cardPage * 50)
       : [];
+  if (seq !== cardsSerial) return;
   table(
     "cardRows",
-    rows.map((c) => [
-      "#" + c.id,
-      status(c.status),
-      c.order_id,
-      c.buyer_id,
-      fmt(c.used_at),
-    ]),
+    rows
+      .slice(0, 50)
+      .map((c) => [
+        "#" + c.id,
+        status(c.status),
+        c.order_id,
+        c.buyer_id,
+        fmt(c.used_at),
+      ]),
     "没有匹配的记录",
   );
   $("previous").disabled = !cardPage;
-  $("next").disabled = rows.length < 50;
+  $("next").disabled = rows.length <= 50;
   $("import").disabled = !state.products.some(
     (p) => p.item_id === item && p.mode === "card",
   );
@@ -471,14 +755,22 @@ for (const id of ["pool", "filter"])
     },
     "change",
   );
-bind("previous", () => {
-  cardPage--;
-  return cards();
-});
-bind("next", () => {
-  cardPage++;
-  return cards();
-});
+for (const [id, step] of [
+  ["previous", -1],
+  ["next", 1],
+]) {
+  bind(id, async () => {
+    const before = cardPage;
+    cardPage = Math.max(0, cardPage + step);
+    try {
+      await cards();
+    } catch (err) {
+      cardPage = before;
+      $(id).disabled = false;
+      throw err;
+    }
+  });
+}
 bind("import", () => {
   text(
     "importHint",
@@ -487,11 +779,51 @@ bind("import", () => {
   $("importModal").showModal();
 });
 $("importModal").addEventListener("close", () => $("addCards").reset());
+bind(
+  "cardFile",
+  async () => {
+    const file = $("cardFile").files[0];
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) throw Error("文件过大，请分批导入");
+    const contents = new TextDecoder("utf-8", { fatal: true }).decode(
+      await file.arrayBuffer(),
+    );
+    if ($("importModal").open && file === $("cardFile").files[0])
+      field("addCards", "lines").value = contents;
+  },
+  "change",
+);
 form("addCards", async () => {
-  const res = await api("cards", "POST", {
+  const payload = {
     item_id: $("pool").value,
     lines: value("addCards", "lines"),
-  });
+  };
+  const r = await api("cards/preview", "POST", payload);
+  if (!$("importModal").open || payload.lines !== value("addCards", "lines"))
+    return;
+  const summary =
+    "商品 " +
+    payload.item_id +
+    " · 共 " +
+    r.total +
+    " 条\n预计新增 " +
+    r.new +
+    " 条，文件内重复 " +
+    r.in_file +
+    " 条，库中已有 " +
+    r.in_db +
+    " 条。";
+  if (!r.new) return toast("没有新卡密，已跳过重复 " + r.total + " 条");
+  if (
+    !confirm(
+      summary +
+        "\n当前缺货 " +
+        r.waiting +
+        " 单，补货后可能自动发货。确认导入？",
+    )
+  )
+    return;
+  const res = await api("cards", "POST", payload);
   $("importModal").close();
   cardPage = 0;
   $("filter").value = "all";
@@ -499,17 +831,27 @@ form("addCards", async () => {
   toast("已导入 " + res.added + " 条，跳过重复 " + res.duplicates + " 条");
 });
 bind("download", async () => {
-  if (!confirm("将导出该商品全部符合筛选条件的明文卡密，请妥善保管。继续？"))
-    return;
+  const params = cardParams(),
+    item = $("pool").value,
+    filter = $("filter").value;
+  const admin = await verifyAdmin(
+    "将下载商品 " +
+      item +
+      " 的" +
+      (filter === "all" ? "全部" : statuses[filter]) +
+      "明文卡密。请妥善保管文件。",
+  );
+  if (!admin) return;
   const blob = await api(
-    "cards/export?" + cardParams(),
+    "cards/export?" + params,
     "POST",
     undefined,
     true,
+    admin,
   );
   const a = node("a");
   a.href = URL.createObjectURL(blob);
-  a.download = $("pool").value + "-" + $("filter").value + ".txt";
+  a.download = item + "-" + filter + ".txt";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 3000);
 });
@@ -590,6 +932,33 @@ function renderWeb() {
           " 笔。" +
           (w.enabled ? "自动处理起点 " + fmt(w.since) + "。" : ""),
   );
+  const active = state.products.filter((p) => p.enabled),
+    empty = active.filter((p) => p.mode === "card" && !p.stock);
+  text(
+    "readiness",
+    [
+      !state.online
+        ? "请先检测登录状态"
+        : !active.length
+          ? "下一步 · 添加并启用商品"
+          : !w.im_checked
+            ? "下一步 · 检测私信连接"
+            : w.enabled
+              ? "正在处理符合条件的新订单"
+              : "请核对商品和库存后再开启",
+      "已启用 " +
+        active.length +
+        " 个商品 · " +
+        empty.length +
+        " 个缺货 · " +
+        (state.settings.configured ? "已配置通知" : "仅本地通知"),
+      state.online && w.excluded
+        ? "有 " + w.excluded + " 笔待发货订单不符合自动处理条件，请到平台核对。"
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
   show("imTest", state.online);
   text(
     "imHint",
@@ -599,14 +968,15 @@ function renderWeb() {
           "。连接测试不会向买家发送消息。"
       : "仅检测私信注册，不创建会话，不向买家发消息。",
   );
-  show("arm", state.online && !w.enabled);
+  show("arm", state.online && !w.enabled && active.length > 0);
   show("disarm", w.enabled);
   const st = { 1: "尚未付款", 2: "待发货", 3: "已发货", 4: "交易完成" };
   $("webOrders").replaceChildren(
     ...(state.online ? w.recent : []).map((r) =>
       row(
         "订单尾号 " + r.tail + " · 商品 " + r.item_id,
-        fmt(r.created),
+        fmt(r.created) +
+          (r.state === "2" && r.excluded ? " · " + r.excluded : ""),
         tag(st[r.state] || "其他状态"),
       ),
     ),
@@ -615,14 +985,17 @@ function renderWeb() {
 for (const [id, enabled] of [
   ["arm", true],
   ["disarm", false],
+  ["stopNow", false],
 ])
   bind(id, async () => {
     const message = enabled
       ? "确认这些商品适用无需寄件？检查私信权限后，将自动向新订单买家发送实际交付内容，并提交无需寄件。"
       : "停止自动发货？待发、缺货及未绑定订单将转为人工处理。";
-    if (!confirm(message)) return;
+    const auth = enabled ? await verifyAdmin(message) : token;
+    if (!auth || (!enabled && !confirm(message + "已提交的平台请求无法撤回。")))
+      return;
     try {
-      await api("account/automatic/" + enabled, "POST");
+      await api("account/automatic/" + enabled, "POST", undefined, false, auth);
       toast(enabled ? "自动发货已开启" : "已停止自动发货");
     } finally {
       await refresh(true);
@@ -630,9 +1003,11 @@ for (const [id, enabled] of [
   });
 function settings() {
   show("webInfo", !!state.web);
-  $("prefs").reset();
-  fill("prefs", state.settings);
-  channel();
+  if (!dirtyPrefs) {
+    $("prefs").reset();
+    fill("prefs", state.settings);
+    channel();
+  }
   text(
     "cookieHint",
     state.mock
@@ -653,8 +1028,12 @@ bind(
   },
   "change",
 );
+$("prefs").addEventListener("input", () => {
+  dirtyPrefs = true;
+});
 form("prefs", async () => {
   await api("settings", "PUT", data("prefs"));
+  dirtyPrefs = false;
   await refresh(true);
   toast("设置已保存");
 });

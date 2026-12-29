@@ -17,6 +17,7 @@ from app.database import (
     Account,
     CardKey,
     Database,
+    History,
     Notice,
     OrderLog,
     ProductRule,
@@ -61,8 +62,9 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(results.count("queued"), 1)
         self.assertEqual(results.count("duplicate"), 35)
-        self.assertEqual(await self.service.submit(paid(buyer="other")), "conflict")
         await asyncio.gather(*(self.service.step() for _ in range(10)))
+        self.assertEqual(await self.service.submit(paid(buyer="other")), "conflict")
+        self.assertEqual((await self.job()).status, "sent")
         self.client.send.assert_awaited_once()
         self.assertIn("DEMO-ONLY-0001", self.client.send.await_args.args[-1])
         async with self.db.session() as s:
@@ -71,6 +73,39 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((key.buyer_id, key.status), ("buyer", "used"))
             notes = (await s.scalars(select(Notice))).all()
             self.assertEqual(sum("库存不足" in n.message for n in notes), 1)
+
+    async def test_conflict_before_dispatch_holds_and_deduplicates_alerts(self):
+        await self.service.submit(paid())
+        for i in range(5):
+            self.assertEqual(await self.service.submit(paid(buyer="other")), "conflict")
+        await self.service.step()
+        self.assertEqual((await self.job()).status, "held")
+        self.client.send.assert_not_called()
+        async with self.db.session() as s:
+            self.assertEqual(await stock(s, "demo-card"), 5)
+            notes = (await s.scalars(select(Notice.message))).all()
+            self.assertEqual(sum("不一致" in n for n in notes), 1)
+
+    async def test_partial_restocks_skip_blocked_job_without_stranding_next(self):
+        for i in range(8):
+            await self.service.submit(paid(i))
+            await self.service.step()
+        async with self.db.write() as s:
+            self.assertEqual(await self.db.add_cards(s, "demo-card", ["ONE", "ONE"]), 1)
+        self.assertEqual(
+            [(await self.job(str(i))).status for i in (5, 6, 7)],
+            ["queued", "empty", "empty"],
+        )
+        self.assertEqual(
+            await self.service.submit(paid(5, item="demo-guide")), "conflict"
+        )
+        await self.service.step()
+        self.assertEqual(
+            [(await self.job(str(i))).status for i in (5, 6, 7)],
+            ["held", "sent", "empty"],
+        )
+        self.assertIn("ONE", self.client.send.await_args.args[-1])
+        self.assertEqual(self.client.send.await_count, 6)
 
     async def test_concurrent_claims_and_replenishment(self):
         await asyncio.gather(*(self.service.submit(paid(i)) for i in range(12)))
@@ -128,6 +163,26 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
         self.assertEqual((await self.job()).status, "sent")
+
+    async def test_upgrade_without_history_preserves_inventory_and_recovers_once(self):
+        await self.service.submit(paid())
+        await self.service.claim()
+        async with self.db.engine.begin() as conn:
+            for name in ("history_received", "history_transition"):
+                await conn.exec_driver_sql("DROP TRIGGER " + name)
+            await conn.exec_driver_sql("DROP TABLE history")
+        await self.db.stop()
+        await self.db.start()
+        await self.db.stop()
+        await self.db.start()
+        self.assertEqual((await self.job()).status, "review")
+        async with self.db.session() as s:
+            self.assertEqual(await stock(s, "demo-card"), 4)
+            self.assertEqual(
+                (await s.scalars(select(History.action))).all(), ["job.review"]
+            )
+        await self.service.step()
+        self.client.send.assert_not_called()
 
     async def test_crash_recovery_and_single_writer(self):
         other = Database(self.config)
@@ -220,6 +275,243 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.c.aclose()
         await self.context.__aexit__(None, None, None)
         self.folder.cleanup()
+
+    async def test_admin_session_revocation_expiry_and_export_gate(self):
+        start = await self.c.post("/api/session")
+        self.assertEqual(start.status_code, 200)
+        self.assertNotIn(self.cfg.admin_token, start.text)
+        token = start.json()["token"]
+        self.assertNotIn(token, repr(self.app.state.access.sessions))
+        auth = {"Authorization": "Bearer " + token}
+        self.assertEqual(
+            (await self.c.get("/api/dashboard", headers=auth)).status_code, 200
+        )
+        for path in ("session", "cards/export?item_id=demo-card"):
+            r = await self.c.post("/api/" + path, headers=auth)
+            self.assertEqual(r.status_code, 403)
+            self.assertNotIn("DEMO-ONLY", r.text)
+        self.assertEqual(
+            (await self.c.delete("/api/session", headers=auth)).status_code, 200
+        )
+        self.assertEqual(
+            (await self.c.get("/api/dashboard", headers=auth)).status_code, 401
+        )
+        token = (await self.c.post("/api/session")).json()["token"]
+        access = self.app.state.access
+        access.sessions[next(iter(access.sessions))] = time.monotonic() - 1
+        self.assertEqual(
+            (
+                await self.c.get(
+                    "/api/dashboard", headers={"Authorization": "Bearer " + token}
+                )
+            ).status_code,
+            401,
+        )
+
+    async def test_auth_before_parsing_and_rate_limit(self):
+        token = (await self.c.post("/api/session")).json()["token"]
+        for i in range(12):
+            r = await self.c.post(
+                "/api/account",
+                headers={"Authorization": "Bearer invalid"},
+                content=b"not valid JSON",
+            )
+            self.assertEqual(r.status_code, 401)
+            self.assertEqual(r.headers["cache-control"], "no-store")
+        blocked = await self.c.post("/api/session")
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("retry-after", blocked.headers)
+        self.assertEqual(
+            (
+                await self.c.get(
+                    "/api/dashboard", headers={"Authorization": "Bearer " + token}
+                )
+            ).status_code,
+            200,
+        )
+
+    async def test_body_limits_and_duplicate_auth(self):
+        path = "/api/account"
+        for body, code in [(b"text", 415), (b"x" * 131073, 413)]:
+            self.assertEqual((await self.c.post(path, content=body)).status_code, code)
+
+        async def chunks():
+            yield b"a" * 65536
+            yield b"a" * 65537
+
+        r = await self.c.post(
+            path, content=chunks(), headers={"Content-Type": "application/json"}
+        )
+        self.assertEqual(r.status_code, 413)
+        duplicate = [("Authorization", "Bearer " + self.cfg.admin_token)] * 2
+        self.assertEqual(
+            (await self.c.post(path, json={}, headers=duplicate)).status_code, 400
+        )
+        self.assertEqual(
+            (
+                await self.c.post(path, json={}, headers={"Content-Encoding": "gzip"})
+            ).status_code,
+            415,
+        )
+
+    async def test_preview_no_mutation_or_secret_disclosure(self):
+        payload = {
+            "item_id": "demo-card",
+            "lines": "\ufeffA-secret\nA-secret\nDEMO-ONLY-0001\nB-secret",
+        }
+        result = await self.c.post("/api/cards/preview", json=payload)
+        self.assertEqual(
+            result.json(), dict(total=4, new=2, in_file=1, in_db=1, waiting=0)
+        )
+        self.assertEqual((await self.c.get("/api/dashboard")).json()["stock"], 5)
+        responses = await asyncio.gather(
+            *(self.c.post("/api/cards", json=payload) for _ in range(3))
+        )
+        self.assertEqual(sum(r.json()["added"] for r in responses), 2)
+        self.assertEqual(
+            (await self.c.post("/api/cards/preview", json=payload)).json()["new"], 0
+        )
+        exported = await self.c.post("/api/cards/export?item_id=demo-card")
+        self.assertEqual(exported.text.count("A-secret"), 1)
+        dashboard = await self.c.get("/api/dashboard")
+        self.assertEqual(dashboard.json()["stock"], 7)
+        self.assertEqual(
+            dashboard.json()["activity"][0]["action"], "cards.export.unused"
+        )
+        self.assertNotIn("A-secret", dashboard.text)
+        self.assertNotIn("A-secret", (self.svc.db.root / "delivery.log").read_text())
+
+    async def test_revision_blocks_stale_form_and_duplicate_create(self):
+        product = (await self.c.get("/api/products/demo-card")).json()
+        self.assertEqual(
+            (
+                await self.c.put("/api/products", json={**product, "title": "新版"})
+            ).status_code,
+            200,
+        )
+        for rev in (product["revision"], "new"):
+            updated = await self.c.put(
+                "/api/products", json={**product, "revision": rev}
+            )
+            self.assertEqual(updated.status_code, 409)
+        self.assertEqual(
+            (await self.c.get("/api/products/demo-card")).json()["title"], "新版"
+        )
+
+    async def test_literal_filter_pagination_and_private_history(self):
+        async with self.svc.db.write() as s:
+            for i in range(53):
+                await self.svc.ingest(
+                    s, paid("ID_" + str(i), item="no-rule", buyer="private-buyer")
+                )
+        page = (await self.c.get("/api/orders?scope=attention&q=ID_")).json()
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["jobs"]), 50)
+        self.assertNotIn("private-buyer", str(page))
+        self.assertFalse((await self.c.get("/api/orders?q=%25")).json()["jobs"])
+        last = (await self.c.get("/api/orders?scope=attention&offset=50")).json()
+        self.assertEqual(len(last["jobs"]), 3)
+        self.assertFalse(last["has_more"])
+        self.assertEqual((await self.c.get("/api/orders?offset=-1")).status_code, 422)
+        await self.svc.submit(paid())
+        async with self.svc.db.write() as s:
+            (await s.get(OrderLog, "A")).due = 0
+        await self.svc.step()
+        r = await self.c.get("/api/orders/detail?order_id=A")
+        self.assertIsNotNone(r.json()["card_id"])
+        self.assertNotIn("DEMO-ONLY", r.text)
+        self.assertEqual(
+            {h["action"] for h in r.json()["history"]},
+            {"job.queued", "card.bound", "job.sending", "job.sent"},
+        )
+        self.assertEqual(
+            (await self.c.get("/api/orders?status=sent")).json()["jobs"][0]["order_id"],
+            "A",
+        )
+
+    async def test_keyword_collision_ignores_case(self):
+        payload = {"keyword": "TEST", "match": "exact", "answer": "ok"}
+        self.assertEqual(
+            (await self.c.put("/api/replies", json=payload)).status_code, 200
+        )
+        self.assertEqual(
+            (
+                await self.c.put("/api/replies", json={**payload, "keyword": "Test"})
+            ).status_code,
+            409,
+        )
+
+    async def test_signout_during_request_rejects_pending_body(self):
+        token = (await self.c.post("/api/session")).json()["token"]
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        }
+
+        async def chunks():
+            yield b'{"item_id":"demo-card",'
+            self.assertEqual(
+                (await self.c.delete("/api/session", headers=headers)).status_code, 200
+            )
+            yield b'"lines":"unwanted"}'
+
+        response = await self.c.post("/api/cards", headers=headers, content=chunks())
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual((await self.c.get("/api/dashboard")).json()["stock"], 5)
+
+    async def test_dead_background_task_is_not_reported_healthy(self):
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        self.svc.tasks.append(task)
+        self.assertEqual((await self.c.get("/healthz")).status_code, 503)
+
+    async def test_browser_cannot_submit_secrets_as_url_without_js(self):
+        r = await self.c.get("/")
+        self.assertIn("form-action 'none'", r.headers["content-security-policy"])
+        self.assertGreater(r.text.count("<form "), 0)
+        self.assertEqual(r.text.count("<form "), r.text.count('<form method="post"'))
+
+    async def test_change_channel_waits_for_old_notification_and_retains_pending_locally(
+        self,
+    ):
+        prefs = {
+            "delay_min": 0,
+            "delay_max": 0,
+            "interval": 0.1,
+            "channel": "webhook",
+            "endpoint": "https://example.org/old",
+        }
+        self.assertEqual(
+            (await self.c.put("/api/settings", json=prefs)).status_code, 200
+        )
+        await self.svc.submit(paid("first"))
+        await self.svc.submit(paid("second"))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(channel, endpoint, chat, text):
+            self.assertEqual(endpoint, prefs["endpoint"])
+            entered.set()
+            await release.wait()
+            return True
+
+        with patch("app.delivery_service.notify", side_effect=send) as notify:
+            task = asyncio.create_task(self.svc.push())
+            await asyncio.wait_for(entered.wait(), 5)
+            change = asyncio.create_task(
+                self.c.put(
+                    "/api/settings",
+                    json={**prefs, "endpoint": "https://example.org/new"},
+                )
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(task, 5)
+            self.assertEqual((await change).status_code, 200)
+            await self.svc.push()
+            self.assertEqual(notify.await_count, 1)
+        async with self.svc.db.session() as s:
+            states = (await s.scalars(select(Notice.status).order_by(Notice.id))).all()
+            self.assertEqual(states, ["sent", "local"])
 
     async def test_auth_static_validation_redaction(self):
         for path in ["/", "/web/app.js", "/web/styles.css", "/healthz"]:

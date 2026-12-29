@@ -35,6 +35,12 @@ jobs:
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           raise SystemExit(not result.wasSuccessful() or result.testsRun == len(result.skipped))
           PY
+      - name: Exercise the console against disposable local accounts
+        if: matrix.python == '3.12'
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ui" --no-fund --no-audit --ignore-scripts --no-save jsdom@26.1.0
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" PYTHONPATH=. python tests/run_console.py
   compose:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -53,6 +59,11 @@ jobs:
           docker compose config --quiet
           docker compose up --build -d --wait --wait-timeout 120
           api() { curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/json" "http://127.0.0.1:8000/api/$1" "${@:2}"; }
+          session=$(api session -X POST | jq -er '.token')
+          echo "::add-mask::$session"
+          curl -fsS -H "Authorization: Bearer $session" http://127.0.0.1:8000/api/dashboard | jq -e '.mock and .stock == 5'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $session" 'http://127.0.0.1:8000/api/cards/export?item_id=demo-card')" = 403
+          api cards/preview -d '{"item_id":"demo-card","lines":"CI-SAMPLE\nCI-SAMPLE"}' | jq -e '.new == 1 and .in_file == 1'
           event='{"kind":"paid","item_id":"demo-card","order_id":"ci-1","buyer_id":"ci"}'
           api mock/event -d "$event" | jq -e '.result == "queued"'
           for i in $(seq 1 20); do
@@ -63,6 +74,8 @@ jobs:
           docker compose up -d --force-recreate --wait --wait-timeout 120
           api mock/event -d "$event" | jq -e '.result == "duplicate"'
           api dashboard | jq -e '.stock == 4 and .jobs[0].attempts == 1'
+          api 'orders/detail?order_id=ci-1' | jq -e '.status == "sent" and .card_id == 1 and ([.history[].action] | index("card.bound") != null)'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $session" http://127.0.0.1:8000/api/dashboard)" = 401
           sed -i 's/^MOCK_MODE=true/MOCK_MODE=false/' .env
           docker compose up -d --force-recreate --wait --wait-timeout 120
           api dashboard | jq -e '(.mock == false) and (.online == false) and (.web.enabled == false) and .stock == 0 and .today == 0'

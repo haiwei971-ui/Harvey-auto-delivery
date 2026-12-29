@@ -111,6 +111,39 @@ class AutoReplyRule(Base):
     __table_args__ = (UniqueConstraint("keyword", "match"),)
 
 
+class History(Base):
+    """Only fixed action codes, counts and local identifiers. Never store payloads."""
+
+    __tablename__ = "history"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[float] = mapped_column(default=time.time)
+    action: Mapped[str]
+    order_id: Mapped[str | None]
+    item_id: Mapped[str | None]
+    count: Mapped[int | None]
+    __table_args__ = (Index("history_by_order", "order_id", "id"),)
+
+
+def record(s, action, *, order=None, item=None, count=None):
+    s.add(History(action=action, order_id=order, item_id=item, count=count))
+
+
+# Triggers cover bulk changes (restock, account stop and startup recovery) too.
+async def install_history(conn):
+    for name, operation, condition in [
+        ("received", "INSERT", "NEW.status <> 'ignored'"),
+        ("transition", "UPDATE OF status", "NEW.status <> OLD.status"),
+    ]:
+        await conn.exec_driver_sql(f"""
+          CREATE TRIGGER IF NOT EXISTS history_{name} AFTER {operation} ON jobs
+          WHEN {condition}
+          BEGIN
+            INSERT INTO history(at,action,order_id,item_id)
+            VALUES ((julianday('now')-2440587.5)*86400,'job.'||NEW.status,NEW.order_id,NEW.item_id);
+          END
+        """)
+
+
 class Notice(Base):
     __tablename__ = "notices"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -169,16 +202,34 @@ class Database:
     def open(self, value):
         return self.cipher.decrypt(value.encode()).decode() if value else ""
 
+    def fingerprint(self, value):
+        return hmac.new(self.key, value.encode(), hashlib.sha256).hexdigest()
+
+    async def preview_cards(self, s, values):
+        unique = list(dict.fromkeys(values))
+        ids = [self.fingerprint(x) for x in unique]
+        existing = 0
+        for start in range(0, len(ids), 400):
+            existing += await s.scalar(
+                select(func.count())
+                .select_from(CardKey)
+                .where(CardKey.fingerprint.in_(ids[start : start + 400]))
+            )
+        return {
+            "total": len(values),
+            "new": len(ids) - existing,
+            "in_file": len(values) - len(ids),
+            "in_db": existing,
+        }
+
     async def add_cards(self, s, item, values):
         rows = [
             dict(
                 item_id=item,
                 secret=self.seal(value),
-                fingerprint=hmac.new(
-                    self.key, value.encode(), hashlib.sha256
-                ).hexdigest(),
+                fingerprint=self.fingerprint(value),
             )
-            for value in values
+            for value in dict.fromkeys(values)
         ]
         before = await stock(s, item)
         await s.execute(
@@ -189,9 +240,17 @@ class Database:
         if remaining >= rule.threshold:
             rule.low = False
         if remaining > before:
+            record(s, "cards.import", item=item, count=remaining - before)
+            # Do not wake every backlogged order on a small replenishment.
+            waiting = (
+                select(OrderLog.order_id)
+                .where(OrderLog.item_id == item, OrderLog.status == "empty")
+                .order_by(OrderLog.created_at, OrderLog.order_id)
+                .limit(remaining - before)
+            )
             await s.execute(
                 update(OrderLog)
-                .where(OrderLog.item_id == item, OrderLog.status == "empty")
+                .where(OrderLog.order_id.in_(waiting))
                 .values(status="queued")
             )
         return remaining - before
@@ -218,6 +277,7 @@ class Database:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.run_sync(Base.metadata.create_all)
+            await install_history(conn)
         async with self.write() as s:
             account = await s.get(Account, 1)
             if account:
