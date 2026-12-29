@@ -35,7 +35,11 @@ class SoldSnapshots(DirectFixture, unittest.IsolatedAsyncioTestCase):
         with patch.object(api, "post", new=AsyncMock(side_effect=pages)) as post:
             await self.svc.poll()
         self.assertEqual(
-            [a.args[1]["offsetRow"] for a in post.await_args_list], [0, 10]
+            [
+                (a.args[1]["offsetRow"], a.args[1]["rowsPerPage"])
+                for a in post.await_args_list
+            ],
+            [(0, 10), (2, 2)],
         )
         d = await self.dash()
         self.assertTrue(d["online"])
@@ -50,6 +54,47 @@ class SoldSnapshots(DirectFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("待核对", diag["detail"][1]["reason"])
         self.assertNotIn("private label", str(diag) + str(d))
         self.assertNotIn("83651", str(diag))
+
+    async def test_short_page_probe_must_see_adjacent_orders(self):
+        await self.enable()
+        before = (await self.dash())["connection"]["last_ok"]
+        rows = [sold(str(i)) for i in range(71000, 71003)]
+
+        async def short_page(api, body):
+            start = body["offsetRow"]
+            return zero_page(rows[start : start + min(2, body["rowsPerPage"])])
+
+        with patch.object(self.svc.web.api, "post", side_effect=short_page):
+            await self.svc.poll()
+        d = await self.dash()
+        self.assertFalse(d["online"] or d["jobs"])
+        self.assertEqual(before, d["connection"]["last_ok"])
+
+    async def test_late_nested_conflicting_payment_preserves_inventory(self):
+        await self.enable()
+        await self.enqueue()
+        self.remote.rows[0]["itemInfo"] = {"attrs": {"paidAmount": "1.23"}}
+        await self.svc.step()
+        d = await self.dash()
+        self.assertEqual(d["stock"], 2)
+        self.assertFalse(self.remote.sent or self.remote.consign)
+        self.assertNotEqual(d["jobs"][0]["status"], "sent")
+
+    async def test_nested_conflicts_cannot_authorize_delivery(self):
+        await self.enable()
+        for attrs in (
+            {"in_refund": True},
+            {"qty": 2},
+            {"paid_amount": "1.23"},
+            {"skuInfo": {"skuId": 77, "sku_id": 78}},
+            {"skuList": [1, 2]},
+        ):
+            with self.subTest(attrs=attrs):
+                self.remote.rows = [sold(itemInfo={"attrs": attrs})]
+                await self.svc.poll()
+                await self.svc.step()
+                self.assertFalse(self.remote.sent or self.remote.consign)
+                self.assertEqual((await self.dash())["stock"], 2)
 
     async def test_unknown_status_cannot_send_even_with_paid_label(self):
         await self.enable()
@@ -68,6 +113,8 @@ class SoldSnapshots(DirectFixture, unittest.IsolatedAsyncioTestCase):
         await self.enable()
         for tail in (
             zero_page([sold("41234")]),
+            {**zero_page([]), "hasMore": True},
+            {**zero_page([]), "hasNextPage": "unknown"},
             {"items": [], "nextPage": True, "totalCount": 0},
             {"items": [], "nextPage": False, "totalCount": 5},
             {},
