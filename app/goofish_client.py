@@ -24,10 +24,13 @@ from .goofish_transport import (
     socket,
 )
 from .sold_orders import (
+    KNOWN_STATES,
     PageOverlap,
     created,
+    needs_tail_check,
     read_page,
     same_record,
+    status_code,
 )
 from .sold_orders import eligible as eligible
 from .sold_orders import shipped as shipped
@@ -62,6 +65,7 @@ class GoofishClient(XianyuClient):
 
     @property
     def summary(self):
+        snapshot = self.diagnostic or {}
         return {
             "seller": "••••" + self.seller[-4:] if self.seller else "",
             "enabled": bool(self.since),
@@ -71,6 +75,8 @@ class GoofishClient(XianyuClient):
             "scanned": self.scanned,
             "waiting": self.pending,
             "excluded": self.excluded,
+            "review_count": snapshot.get("review_count", 0),
+            "zero_verified": snapshot.get("zero_verified", False),
             "more": self.more,
             "recent": self.preview,
         }
@@ -137,20 +143,29 @@ class GoofishClient(XianyuClient):
         self.since = since
         self.baseline = baseline
 
+    async def sold_page(self, page):
+        return await self.api.post(
+            SOLD,
+            {
+                "pageNumber": page,
+                "orderStatus": "ALL",
+                "offsetRow": (page - 1) * 10,
+                "rowsPerPage": 10,
+            },
+        )
+
     async def pages(self, limit, anchors):
         rows = {}
+        zero_verified = False
         for page in range(1, limit + 1):
-            res = await self.api.post(
-                SOLD,
-                {
-                    "pageNumber": page,
-                    "orderStatus": "ALL",
-                    "offsetRow": (page - 1) * 10,
-                    "rowsPerPage": 10,
-                },
-            )
+            res = await self.sold_page(page)
             try:
-                batch, more = read_page(res, page)
+                if page == 1 and needs_tail_check(res):
+                    tail = await self.sold_page(2)
+                    batch, more = read_page(res, page, second_page=tail)
+                    zero_verified = True
+                else:
+                    batch, more = read_page(res, page)
             except WebError as exc:
                 bad = res.get("items") if isinstance(res, dict) else []
                 self.diagnostic = report(
@@ -171,17 +186,17 @@ class GoofishClient(XianyuClient):
                 page >= 3 and anchors is not None and not anchors.isdisjoint(rows)
             ):
                 break
-        return rows, more
+        return rows, more, zero_verified
 
     async def scan(self, *, pages=3, anchors=None):
         self.policies = await policies(self.db)
         self.diagnostic = None
         try:
-            rows, more = await self.pages(pages, anchors)
+            rows, more, zero_verified = await self.pages(pages, anchors)
         except PageOverlap:
             # Never combine two different snapshots or ingest a partial page.
             try:
-                rows, more = await self.pages(pages, anchors)
+                rows, more, zero_verified = await self.pages(pages, anchors)
             except PageOverlap:
                 raise Temporary() from None
         self.diagnostic = report(
@@ -190,6 +205,7 @@ class GoofishClient(XianyuClient):
             seller=self.seller,
             since=self.since,
             baseline=self.baseline,
+            zero_verified=zero_verified,
         )
         self.preview = [
             {
@@ -197,10 +213,11 @@ class GoofishClient(XianyuClient):
                 "item_id": str(r["auctionId"])
                 if NUMERIC.fullmatch(str(r.get("auctionId", "")))
                 else "—",
-                "state": str(r["orderStatus"]),
+                "state": status_code(r),
+                "needs_review": status_code(r) not in KNOWN_STATES,
                 "created": created(r),
                 "excluded": "开启前已有订单"
-                if key in self.baseline
+                if key in self.baseline and status_code(r) in KNOWN_STATES
                 else self.reason_for(r),
             }
             for key, r in list(rows.items())[:5]

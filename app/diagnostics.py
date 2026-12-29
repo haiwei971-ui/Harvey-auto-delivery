@@ -8,7 +8,7 @@ from sqlalchemy.orm import defer
 
 from .database import ProductRule
 from .goofish_transport import NUMERIC, SOLD, WebError, decode
-from .sold_orders import exclusion, read_page
+from .sold_orders import KNOWN_STATES, REVIEW_STATUS, exclusion, read_page, status_code
 from .terms import REASONS, cents, sku, terms_error
 
 FIELDS = (
@@ -64,7 +64,9 @@ def reason_for(row, rules, seller, since):
     return REASONS.get(error, "")
 
 
-def report(rows, rules, *, seller="", since=0, baseline=(), failure=""):
+def report(
+    rows, rules, *, seller="", since=0, baseline=(), failure="", zero_verified=False
+):
     fields = {k: Counter() for k in FIELDS}
     reasons = Counter()
     variants = Counter()
@@ -91,11 +93,14 @@ def report(rows, rules, *, seller="", since=0, baseline=(), failure=""):
         variant = sku(row)
         label = "不明确" if variant is None else "单一 SKU" if variant else "无规格"
         variants[label] += 1
+        code = status_code(row)
         # An offline sample has no authenticated identity. Only check internal consistency.
         owner = seller or str(row.get("sellerId", ""))
         reason = (
             "卖家标识无效"
             if owner and not NUMERIC.fullmatch(owner)
+            else REVIEW_STATUS
+            if code not in KNOWN_STATES
             else "开启前已有订单"
             if str(row.get("bizOrderId")) in baseline
             else reason_for(row, rules, owner, since)
@@ -103,11 +108,13 @@ def report(rows, rules, *, seller="", since=0, baseline=(), failure=""):
         reason = reason or ("整页已拦截" if failure else "字段与规则相符")
         reasons[reason] += 1
         if i <= 10:
-            detail.append({"row": i, "spec": label, "reason": reason})
+            detail.append({"row": i, "spec": label, "reason": reason, "status": code})
     return {
         "at": time.time(),
         "total": len(rows),
         "failure": failure,
+        "zero_verified": zero_verified,
+        "review_count": reasons[REVIEW_STATUS],
         "fields": fields,
         "reasons": reasons,
         "variants": variants,

@@ -173,8 +173,15 @@ const view = (id) =>
     await until(() => $("webStatus").textContent === "只读监听");
     assert($("webScan").textContent.includes("••••6789"));
     assert($("webOrders").textContent.includes("8901"));
+    assert($("webOrders").textContent.includes("待核对 · 状态码 12"));
+    assert($("webScan").textContent.includes("另有 1 笔状态待核对"));
+    assert($("banner").textContent.includes("不自动处理"));
     assert.equal(cf.value, "");
     assert($("disarm").hidden);
+    view("operations");
+    await until(() => $("snapshot").textContent.includes("状态码 12"));
+    assert(!$("snapshot").textContent.includes("private-label"));
+    assert(!$("snapshot").textContent.includes("52006007"));
     view("home");
     await until(() => !$("syncBox").hidden);
     $("batchCheck").click();

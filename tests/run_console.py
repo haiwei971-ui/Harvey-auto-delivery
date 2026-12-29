@@ -19,7 +19,10 @@ from app.main import create_app
 
 async def check(root, mock):
     platform = Platform()
-    platform.rows = [sold()]
+    platform.rows = [
+        sold(),
+        sold("52006007", orderStatus=12, orderStatusMsg="private-label"),
+    ]
 
     def offline_adapter(db):
         return GoofishClient(

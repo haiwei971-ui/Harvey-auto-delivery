@@ -7,12 +7,47 @@ from datetime import datetime, timedelta, timezone
 from .goofish_transport import NUMERIC, WebError
 from .terms import MAX_QTY, line_error, sku
 
+KNOWN_STATES = frozenset("12345678")
+REVIEW_STATUS = "状态码待核对，不自动处理"
+NO_MORE = {"0", "false", "no"}
+
 
 class PageOverlap(Exception):
     """An identical row moved between pages during this scan."""
 
 
-def read_page(res, page):
+def status_code(row):
+    """Only bounded decimal codes may be exposed in a redacted report."""
+    value = row.get("orderStatus")
+    if type(value) not in (int, str):
+        return ""
+    code = str(value)
+    return code if re.fullmatch(r"0|[1-9][0-9]{0,2}", code) else ""
+
+
+def needs_tail_check(res):
+    # Some personal seller responses use zero as a placeholder even with rows.
+    return (
+        isinstance(res, dict)
+        and str(res.get("totalCount", "")).strip() == "0"
+        and str(res.get("nextPage", "")).strip().lower() in NO_MORE
+        and isinstance(res.get("items"), list)
+        and 0 < len(res["items"]) <= 10
+    )
+
+
+def confirmed_empty_tail(res):
+    if not isinstance(res, dict):
+        return False
+    count = str(res.get("totalCount", "")).strip()
+    return (
+        str(res.get("nextPage", "")).strip().lower() in NO_MORE
+        and ("totalCount" not in res or count == "0")
+        and (res.get("items") == [] or ("items" not in res and count == "0"))
+    )
+
+
+def read_page(res, page, *, second_page=None):
     if not isinstance(res, dict):
         raise WebError("已售订单结构异常")
     flag = str(res.get("nextPage", "")).strip().lower()
@@ -20,15 +55,20 @@ def read_page(res, page):
     if "totalCount" in res and not re.fullmatch(r"[0-9]{1,12}", total):
         raise WebError("已售订单总数异常")
     items = res.get("items")
-    if total == "0" and not flag:
+    if page == 1 and needs_tail_check(res):
+        if not confirmed_empty_tail(second_page):
+            raise WebError("已售总数为零但有订单，需要第二页确认为空且无下页")
+        # Discard only this inconsistent count, never any row or identity check.
+        total = ""
+    if total == "0" and not flag and not items:
         flag = "false"
-    if items is None and (total == "0" or (not total and flag in {"0", "false", "no"})):
+    if items is None and (total == "0" or (not total and flag in NO_MORE)):
         items = []
     more = flag in {"1", "true", "yes"}
     if (
         not isinstance(items, list)
         or len(items) > 10
-        or (not more and flag not in {"0", "false", "no"})
+        or (not more and flag not in NO_MORE)
         or (not items and more)
         or (not items and page == 1 and total not in {"0", ""})
         or (items and total == "0")
@@ -51,7 +91,7 @@ def read_page(res, page):
         key = str(row["bizOrderId"])
         if key in parsed:
             raise WebError("同页出现重复订单，请重新检测")
-        if str(row.get("orderStatus")) not in set("12345678"):
+        if not status_code(row):
             raise WebError("发现无法识别的订单状态")
         parsed[key] = row
     return parsed, more
@@ -135,7 +175,10 @@ def shipped(row, seller, key, item, buyer):
 
 
 def exclusion(row, seller, since, *, detailed=False):
-    if str(row.get("orderStatus")) != "2":
+    state = status_code(row)
+    if state not in KNOWN_STATES:
+        return REVIEW_STATUS
+    if state != "2":
         return "非待发货"
     if not refund_clear(row):
         return "退款或售后状态不明确"

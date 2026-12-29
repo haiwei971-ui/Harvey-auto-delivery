@@ -299,7 +299,8 @@ function dashboard() {
           fmt(d.web.last_scan) +
           " · 待发货 " +
           d.web.waiting +
-          " 笔" +
+          " 笔。" +
+          reviewHint(d.web) +
           (d.web.more ? " · 仅覆盖近期订单，较早的订单请另行核对。" : "")
         : "模拟环境仅消耗演示库存，不连接闲鱼。请勿录入真实凭据。",
   );
@@ -1146,6 +1147,11 @@ bind("imTest", async () => {
     await refresh(true);
   }
 });
+function reviewHint(web) {
+  return web.review_count
+    ? "另有 " + web.review_count + " 笔状态待核对，不自动处理。"
+    : "";
+}
 function renderWeb() {
   const w = state.web;
   if (!w) return;
@@ -1172,6 +1178,8 @@ function renderWeb() {
           " 笔，待发货 " +
           w.waiting +
           " 笔。" +
+          (w.zero_verified ? "已复核第二页。" : "") +
+          reviewHint(w) +
           (w.enabled ? "自动处理起点 " + fmt(w.since) + "。" : ""),
   );
   const active = state.products.filter((p) => p.enabled),
@@ -1219,7 +1227,9 @@ function renderWeb() {
         "订单尾号 " + r.tail + " · 商品 " + r.item_id,
         fmt(r.created) +
           (r.state === "2" && r.excluded ? " · " + r.excluded : ""),
-        tag(st[r.state] || "其他状态"),
+        r.needs_review
+          ? tag("待核对 · 状态码 " + r.state, "warn")
+          : tag(st[r.state] || "其他状态"),
       ),
     ),
   );
@@ -1340,6 +1350,8 @@ function renderReport(id, r, offline = false) {
       node("p", "样本未核实当前卖家、启用时间、库存和私信，结果仅供排查。"),
     );
   if (r.failure) box.append(node("p", r.failure, "sample warn"));
+  if (r.zero_verified)
+    box.append(node("p", "平台总数为零但返回了订单，已复核第二页为空且无下页。"));
   for (const [why, n] of Object.entries(r.reasons))
     box.append(
       row(why, "", tag(n + " 笔", why === "字段与规则相符" ? "good" : "warn")),
@@ -1347,7 +1359,13 @@ function renderReport(id, r, offline = false) {
   const list = node("details", null, "fold");
   list.append(node("summary", "字段类型与前 10 笔判定"));
   for (const v of r.detail)
-    list.append(row("第 " + v.row + " 笔 · " + v.spec, v.reason));
+    list.append(
+      row(
+        "第 " + v.row + " 笔 · " + v.spec +
+          (v.status ? " · 状态码 " + v.status : ""),
+        v.reason,
+      ),
+    );
   for (const [name, counts] of Object.entries(r.fields))
     list.append(
       row(
