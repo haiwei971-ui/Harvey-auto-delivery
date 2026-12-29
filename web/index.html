@@ -99,6 +99,7 @@
           </div>
         </header>
         <div id="banner" hidden></div>
+        <div id="workerAlert" role="alert" hidden></div>
         <section id="home">
           <div class="grid gap-4 grid-cols-2 xl:grid-cols-4 mb-5">
             <article class="panel hero">
@@ -117,6 +118,30 @@
               <span>待处理</span><strong id="pending">0</strong
               ><small>含待发、缺货、待核对</small>
             </article>
+          </div>
+          <div class="panel mb-5" id="syncBox" hidden>
+            <div class="bar">
+              <h2>订单对账</h2>
+              <div class="actions">
+                <button id="differences">查看差异</button
+                ><button id="batchCheck" class="primary">只读对账</button>
+              </div>
+            </div>
+            <div class="syncInfo">
+              <div><small>最近心跳</small><strong id="heartAt">—</strong></div>
+              <div>
+                <small>订单同步完成</small><strong id="syncAt">—</strong>
+              </div>
+              <div>
+                <small>最近对账</small><strong id="checkedAt">—</strong>
+              </div>
+            </div>
+            <p id="syncHint"></p>
+            <p id="batchResult" class="sample" role="status" hidden></p>
+            <details id="missingPanel" hidden>
+              <summary id="missingTitle"></summary>
+              <div id="missingRows" class="max-h-80 overflow-auto"></div>
+            </details>
           </div>
           <div class="panel mb-5">
             <div class="bar">

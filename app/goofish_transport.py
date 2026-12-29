@@ -13,7 +13,7 @@ from urllib.parse import unquote
 import aiohttp
 import httpx
 
-from .xianyu_client import Offline
+from .xianyu_client import Offline, Temporary
 
 WEB = "https://www.goofish.com"
 H5 = "https://h5api.m.goofish.com/h5"
@@ -114,6 +114,8 @@ class MTop:
                         "User-Agent": CLIENT,
                     },
                 ) as resp:
+                    if resp.status_code in {408, 500, 502, 503, 504}:
+                        raise Temporary()
                     if resp.status_code != 200:
                         raise WebError("平台拒绝或网络异常，请在闲鱼客户端核实")
                     payload = bytearray()
@@ -122,6 +124,12 @@ class MTop:
                         if len(payload) > 4_194_304:
                             raise WebError("接口响应过大，已暂停")
                     result = json.loads(payload)
+            except (
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ):
+                raise
             except (ValueError, httpx.HTTPError, UnicodeError):
                 raise WebError("平台响应未确认，请检查网络和登录状态") from None
             if not isinstance(result, dict) or result.get("api", api) != api:
@@ -188,8 +196,17 @@ async def socket():
         cookie_jar=aiohttp.DummyCookieJar(),
         headers={"User-Agent": CLIENT},
     ) as session:
-        async with session.ws_connect(IM, origin=WEB, max_msg_size=2**20) as ws:
+        # Bound connection setup separately from sending and acknowledgement.
+        async with asyncio.timeout(12):
+            ws = await session.ws_connect(IM, origin=WEB, max_msg_size=2**20)
+        try:
             yield ws
+        finally:
+            try:
+                async with asyncio.timeout(5):
+                    await ws.close()
+            except (TimeoutError, aiohttp.ClientConnectionError):
+                pass
 
 
 class Chat:
@@ -223,7 +240,7 @@ class Chat:
                     continue
                 if h.get("mid") != mid:
                     continue
-                if msg.get("code") != 200 or msg.get("error") or h.get("error"):
+                if str(msg.get("code")) != "200" or msg.get("error") or h.get("error"):
                     raise WebError("私信服务未接受请求")
                 result = msg.get("body")
                 if result is None and path == "/reg":

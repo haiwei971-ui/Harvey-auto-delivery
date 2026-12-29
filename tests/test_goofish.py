@@ -61,6 +61,14 @@ class Platform:
         api = req.url.params["api"]
         body = json.loads(parse_qs(req.content.decode())["data"][0])
         self.reads.append(api)
+        if self.broken == "disconnect" or (
+            self.broken == "im-down" and api == IM_TOKEN
+        ):
+            raise httpx.ConnectError("test disconnected")
+        if self.broken in (403, 429, 500, 502, 503, 504):
+            return httpx.Response(self.broken)
+        if self.broken == "second" and api == SOLD and body["offsetRow"] == 10:
+            raise httpx.ReadTimeout("second page")
         if self.broken == "redirect":
             return httpx.Response(307, headers={"Location": "https://example.com/"})
         if self.broken == "challenge":
@@ -185,7 +193,7 @@ class Platform:
         return self.frames.pop(0)
 
 
-class DirectTests(unittest.IsolatedAsyncioTestCase):
+class DirectFixture:
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = Config(secrets.token_hex(32), Path(self.tmp.name), mock=False)
@@ -252,6 +260,8 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         await self.svc.poll()
         self.assertEqual((await self.dash())["jobs"][0]["status"], "queued")
 
+
+class DirectTests(DirectFixture, unittest.IsolatedAsyncioTestCase):
     async def test_web_end_to_end_and_restart(self):
         await self.enable()
         await self.enqueue()

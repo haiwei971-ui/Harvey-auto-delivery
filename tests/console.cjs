@@ -128,6 +128,17 @@ const view = (id) =>
     assert($("webOrders").textContent.includes("8901"));
     assert.equal(cf.value, "");
     assert($("disarm").hidden);
+    view("home");
+    await until(() => !$("syncBox").hidden);
+    $("batchCheck").click();
+    await until(() => !$("missingPanel").hidden);
+    assert($("missingRows").textContent.includes("8901"));
+    assert(!$("missingRows").textContent.includes("12345678912345678901"));
+    assert($("batchResult").textContent.includes("本地核对 0 笔"));
+    $("differences").click();
+    await until(() => $("differences").getAttribute("aria-pressed") === "true");
+    view("settings");
+    await until(() => !$("settings").hidden);
     $("imTest").click();
     await until(() => $("imHint").textContent.includes("上次连接成功"));
     console.log(

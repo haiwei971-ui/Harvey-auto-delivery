@@ -54,6 +54,33 @@ class WebBinding(Base):
     baseline: Mapped[str] = mapped_column(default="[]")
 
 
+class SyncState(Base):
+    """One durable, non-secret checkpoint per single-seller database."""
+
+    __tablename__ = "sync_state"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_ok: Mapped[float] = mapped_column(default=0)
+    anchors: Mapped[str] = mapped_column(default="[]")
+    coverage: Mapped[str] = mapped_column(default="initial")
+    lost_at: Mapped[float] = mapped_column(default=0)
+    retry_at: Mapped[float] = mapped_column(default=0)
+    failures: Mapped[int] = mapped_column(default=0)
+    manual: Mapped[bool] = mapped_column(default=False)
+    needs_im: Mapped[bool] = mapped_column(default=False)
+    last_check: Mapped[float] = mapped_column(default=0)
+
+
+class OrderCheck(Base):
+    """One latest platform observation per local order, no raw response data."""
+
+    __tablename__ = "order_checks"
+    order_id: Mapped[str] = mapped_column(primary_key=True)
+    result: Mapped[str]
+    checked_at: Mapped[float]
+    attention: Mapped[bool]
+    __table_args__ = (Index("open_checks", "attention", "checked_at"),)
+
+
 class ProductRule(Base):
     __tablename__ = "products"
     item_id: Mapped[str] = mapped_column(primary_key=True)
@@ -279,6 +306,8 @@ class Database:
             await conn.run_sync(Base.metadata.create_all)
             await install_history(conn)
         async with self.write() as s:
+            if not await s.get(SyncState, 1):
+                s.add(SyncState(id=1))
             account = await s.get(Account, 1)
             if account:
                 if self.open(account.check_key) != "harvey":
@@ -294,6 +323,16 @@ class Database:
                     .where(OrderLog.status == "im_ack")
                     .values(status="im_only")
                 )
+                if self.config.direct and (accepted.rowcount or res.rowcount):
+                    # Crash while a remote write may be in flight. Restoring a
+                    # database flag must not arm the rest of the queue.
+                    await s.execute(update(WebBinding).values(since=0, baseline="[]"))
+                    await s.execute(
+                        update(OrderLog)
+                        .where(OrderLog.status.in_(("queued", "unmapped", "empty")))
+                        .values(status="held")
+                    )
+                    record(s, "web.interrupted")
                 if accepted.rowcount:
                     s.add(
                         Notice(

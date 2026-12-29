@@ -41,6 +41,20 @@ jobs:
           set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/ui" --no-fund --no-audit --ignore-scripts --no-save jsdom@26.1.0
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" PYTHONPATH=. python tests/run_console.py
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Run 2880 simulated polling intervals with outages and restarts
+        run: PYTHONPATH=. python tests/soak.py
   compose:
     runs-on: ubuntu-latest
     timeout-minutes: 12

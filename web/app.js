@@ -115,7 +115,7 @@ function bind(el, fn, type = "click") {
         button &&
         !["previous", "next", "prevJob", "nextJob"].includes(button.id)
       )
-        button.disabled = false;
+        button.disabled = button.id === "batchCheck" && !state?.online;
     }
   });
 }
@@ -195,7 +195,45 @@ function dashboard() {
         : "LIVE · 授权网关",
   );
   for (const id of ["simulate", "tryReply", "offline"]) show(id, d.mock);
-  text("online", d.online ? "在线" : "已暂停");
+  const c = d.connection;
+  text("online", d.online ? "在线" : c.retry_at ? "重连中" : "已暂停");
+  show("syncBox", !!d.web);
+  const unhealthy = d.workers.filter((w) => !w.healthy);
+  show("workerAlert", !!unhealthy.length);
+  if (unhealthy.length)
+    text(
+      "workerAlert",
+      "后台任务延迟或连续失败 · " +
+        unhealthy
+          .map(
+            (x) =>
+              ({
+                step: "发货",
+                poll: "订单",
+                probe: "心跳",
+                reconnect: "重连",
+                push: "通知",
+              })[x.name] || x.name,
+          )
+          .join("、") +
+        "。请核对运行日志。",
+    );
+  if (d.web) {
+    text("heartAt", fmt(c.heartbeat));
+    text("syncAt", fmt(c.last_ok));
+    text("checkedAt", fmt(c.last_check));
+    text("differences", "对账差异 " + d.discrepancies);
+    $("differences").classList.toggle("hot", d.discrepancies > 0);
+    $("batchCheck").disabled = !d.online || !!$("batchCheck").dataset.busy;
+    text(
+      "syncHint",
+      c.coverage === "gap"
+        ? "订单窗口未衔接，已转只读。请先在平台核对遗漏订单。"
+        : c.coverage === "stale"
+          ? "同步间隔过长或时间异常，已转只读。请核对积压订单。"
+          : "批量读取最近至多 100 笔已售订单，更新本地核对结果。不会发私信、扣卡或提交发货。",
+    );
+  }
   text("reason", d.reason);
   text("today", d.today);
   text("pending", d.pending);
@@ -218,7 +256,15 @@ function dashboard() {
   text(
     "banner",
     !d.online
-      ? d.reason + "。请在系统设置中重新检测。"
+      ? d.reason +
+          (c.retry_at
+            ? "。连续失败 " +
+              c.failures +
+              " 次 · 预计下次复查 " +
+              fmt(c.retry_at) +
+              "。" +
+              (d.web?.enabled ? "已暂停发货，核验通过后可能自动恢复。" : "")
+            : "。请在系统设置中重新检测。")
       : d.web
         ? (d.web.enabled
             ? "自动发货已开启，"
@@ -251,7 +297,63 @@ function dashboard() {
   );
   if (!d.notices.length) text("alerts", "暂无通知");
 }
+bind("batchCheck", async () => {
+  show("batchResult", true);
+  show("missingPanel", false);
+  text("batchResult", "正在核对平台订单…");
+  try {
+    const r = await api("orders/reconcile", "POST");
+    show("missingPanel", r.untracked.length > 0);
+    text(
+      "missingTitle",
+      "本次快照有 " +
+        r.untracked.length +
+        " 笔平台待发货订单未在本地收单，展开核实",
+    );
+    $("missingRows").replaceChildren(
+      ...r.untracked.map((o) =>
+        row("订单尾号 " + o.tail + " · 商品 " + o.item_id, o.reason),
+      ),
+    );
+    text(
+      "batchResult",
+      fmt(Date.now() / 1000) +
+        " · 平台读取 " +
+        r.scanned +
+        " 笔，本地核对 " +
+        r.compared +
+        " 笔。确认发货 " +
+        r.resolved +
+        " 笔，需介入 " +
+        r.flagged +
+        " 笔，其中 " +
+        r.outside +
+        " 笔不在查询范围。" +
+        (r.more ? "仍有更早订单，请到平台核查。" : ""),
+    );
+  } catch (e) {
+    text("batchResult", e.message);
+    throw e;
+  } finally {
+    await refresh();
+  }
+});
 const actionNames = {
+  "web.interrupted": "发货中断，已转只读",
+  "network.lost": "网络中断",
+  "network.restored": "连接已恢复",
+  "sync.gap": "订单窗口未衔接",
+  "sync.stale": "同步时间异常或过久",
+  "check.batch": "批量只读对账",
+  "check.single": "单笔只读核对",
+  "check.outside": "不在查询范围",
+  "check.unknown_im": "平台已发货，私信待核实",
+  "check.elsewhere": "平台已发货，本地无受理回执",
+  "check.closed": "订单已关闭",
+  "check.identity": "订单身份冲突",
+  "check.refund": "售后异常",
+  "check.unverified": "平台证据不足",
+  "check.held": "需人工处理",
   "web.enabled": "已开启自动发货",
   "web.stopped": "已停止自动发货",
   "product.saved": "已保存商品",
@@ -314,7 +416,16 @@ async function detail(orderId) {
       "收单 " + fmt(j.created_at) + " · 已尝试 " + j.attempts + " 次",
     ),
   );
-  text("guide", guides[j.status] || "请核对平台记录");
+  const flagged = j.check?.attention;
+  text(
+    "guide",
+    (flagged
+      ? "对账差异 · " + j.check.label + "（" + fmt(j.check.at) + "）\n"
+      : "") +
+      (flagged && j.status === "sent"
+        ? "本地有历史发货记录，请核实平台现状，勿重发。"
+        : guides[j.status] || "请核对平台记录"),
+  );
   $("timeline").replaceChildren(...j.history.map(historyRow));
   if (!j.history.length) text("timeline", "这笔订单暂无处理记录");
   const actions = $("jobActions");
@@ -340,7 +451,10 @@ async function detail(orderId) {
         return goCards(j.item_id);
       }),
     );
-  if (["review", "unmapped", "im_only", "held"].includes(j.status)) {
+  if (
+    ["review", "unmapped", "im_only", "held"].includes(j.status) ||
+    (flagged && j.status === "sent")
+  ) {
     const link = j.status === "unmapped";
     actions.append(
       button(link ? "绑定并发货" : "核对后归档", async () => {
@@ -400,6 +514,7 @@ async function jobs(snapshot = null) {
     ["recent", "all"],
     ["waiting", "pending"],
     ["attention", "attention"],
+    ["differences", "differences"],
   ]) {
     $(id).classList.toggle("active", scope === k);
     $(id).setAttribute("aria-pressed", String(scope === k));
@@ -422,7 +537,7 @@ async function jobs(snapshot = null) {
         j.item_id,
         modes[j.mode],
         String(j.attempts),
-        badge,
+        j.check ? tag(j.check.label, "warn") : badge,
         button("详情", () => detail(j.order_id)),
       ];
     }),
@@ -523,6 +638,7 @@ for (const [id, k] of [
   ["recent", "all"],
   ["waiting", "pending"],
   ["attention", "attention"],
+  ["differences", "differences"],
   ["resetQuery", "all"],
 ])
   bind(id, () => {
@@ -915,7 +1031,13 @@ function renderWeb() {
   if (!w) return;
   text(
     "webStatus",
-    !state.online ? "未连接" : w.enabled ? "自动发货中" : "只读监听",
+    !state.online
+      ? state.connection.retry_at
+        ? "重连中"
+        : "未连接"
+      : w.enabled
+        ? "自动发货中"
+        : "只读监听",
   );
   text(
     "webScan",

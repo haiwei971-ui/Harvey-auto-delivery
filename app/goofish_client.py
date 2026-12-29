@@ -2,16 +2,13 @@
 
 import asyncio
 import json
-import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from sqlalchemy import update
 
-from .database import Account, OrderLog, WebBinding, record
+from .database import Account, OrderLog, SyncState, WebBinding, record
 from .goofish_transport import (
     CONSIGN,
     IM_APP,
@@ -25,115 +22,20 @@ from .goofish_transport import (
     cookie_fields,
     socket,
 )
-from .xianyu_client import Batch, Event, XianyuClient
+from .sold_orders import (
+    PageOverlap,
+    created,
+    exclusion,
+    read_page,
+    same_record,
+)
+from .sold_orders import eligible as eligible
+from .sold_orders import shipped as shipped
+from .xianyu_client import Batch, Event, Temporary, XianyuClient
 
 
 class Hold(Exception):
     """Order is no longer verifiably deliverable."""
-
-
-def created(row):
-    raw = str(row.get("createTime", ""))
-    if raw.isdigit() and len(raw) in (10, 13):
-        return int(raw) / (1000 if len(raw) == 13 else 1)
-    try:
-        return (
-            datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
-            .replace(tzinfo=timezone(timedelta(hours=8)))
-            .timestamp()
-        )
-    except ValueError:
-        return 0
-
-
-def same_record(row, seller, key, item, buyer):
-    return (
-        str(row.get("bizOrderId")) == key
-        and str(row.get("auctionId")) == item
-        and str(row.get("buyerId")) == buyer
-        and seller != buyer
-        and str(row.get("sellerId", seller)) == seller
-    )
-
-
-def refund_clear(row):
-    keys = ("fastRefund", "inRefund", "refundStatus", "isRefund")
-    present = [key for key in keys if key in row]
-    return (
-        bool(present)
-        and all(str(row[key]).lower() in ("0", "false") for key in present)
-        and not any(
-            tag in str(row.get("orderStatusMsg") or "")
-            for tag in ("退款", "退货", "售后", "关闭", "取消", "维权", "纠纷", "仲裁")
-        )
-    )
-
-
-def payment_label(label):
-    # A fragment like "已付款" can be embedded in a denial or conditional text.
-    if not isinstance(label, str):
-        return False
-    return bool(
-        re.fullmatch(
-            r"(?:(?:买家)?已(?:付款|支付|付)[，,、。 ]*)?(?:等待|待|等)(?:卖家|你|您)?(?:发货|寄出)|(?:买家)?已(?:付款|支付)",
-            label.strip(),
-        )
-    )
-
-
-def shipped(row, seller, key, item, buyer):
-    return bool(
-        row
-        and same_record(row, seller, key, item, buyer)
-        and str(row.get("orderStatus")) in ("3", "4")
-        and isinstance(row.get("orderStatusMsg"), str)
-        and re.fullmatch(
-            r"(?:(?:卖家)?已发货[，,、。 ]*)?(?:等待|待|等)(?:买家)?(?:确认)?收货|(?:卖家)?已发货|交易(?:成功|完成)|(?:买家)?已(?:确认收货|收货|完成)",
-            row["orderStatusMsg"].strip(),
-        )
-        and refund_clear(row)
-    )
-
-
-def exclusion(row, seller, since):
-    if str(row.get("orderStatus")) != "2":
-        return "非待发货"
-    if not refund_clear(row):
-        return "退款或售后状态不明确"
-    if str(row.get("buyAmount")) != "1":
-        return "数量不等于一或未知"
-    # This edition has no SKU-specific fulfilment. Never guess which code to send.
-    if (
-        any(
-            str(row.get(key, "")).lower() not in ("", "none", "0", "false")
-            for key in (
-                "skuId",
-                "skuInfo",
-                "skuName",
-                "isSku",
-                "isSKU",
-                "isMultiSku",
-                "isBargain",
-            )
-        )
-        or str(row.get("idleTradeType", "")).upper() == "BARGAIN"
-    ):
-        return "规格或议价订单需人工核对"
-    if not payment_label(row.get("orderStatusMsg")):
-        return "付款状态不明确"
-    if not since < created(row) <= time.time() + 5:
-        return "不在自动发货时间内"
-    price = str(row.get("totalFee", ""))
-    if not re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,4})?", price) or Decimal(price) <= 0:
-        return "金额异常或缺失"
-    ids = [str(row.get(k, "")) for k in ("bizOrderId", "auctionId", "buyerId")]
-    if not all(NUMERIC.fullmatch(v) for v in ids) or not same_record(row, seller, *ids):
-        return "订单或买卖双方信息不完整"
-    return ""
-
-
-def eligible(row, seller, since):
-    return not exclusion(row, seller, since)
 
 
 class GoofishClient(XianyuClient):
@@ -192,7 +94,7 @@ class GoofishClient(XianyuClient):
         self.device = pin.device if pin else f"{uuid.uuid4()}-{uid}"
         self.since = pin.since if pin else 0
         self.baseline = set(json.loads(pin.baseline)) if pin else set()
-        if not self.last_scan:
+        if not self.last_scan and not self.since:
             await self.scan()
         await self.persist()
 
@@ -205,7 +107,8 @@ class GoofishClient(XianyuClient):
             if self.since:
                 return
             await self.check_im()
-            baseline = set(await self.scan())
+            sample = await self.scan()
+            baseline = set(sample)
             await self.persist()
         else:
             baseline = set()
@@ -216,6 +119,11 @@ class GoofishClient(XianyuClient):
                 pin.since = since
                 pin.baseline = json.dumps(sorted(baseline))
                 record(s, "web.enabled" if enabled else "web.stopped")
+            if enabled:
+                checkpoint = await s.get(SyncState, 1)
+                checkpoint.last_ok = since
+                checkpoint.anchors = json.dumps(list(sample)[:5])
+                checkpoint.coverage = "ok"
             if not enabled:
                 await s.execute(
                     update(OrderLog)
@@ -225,10 +133,9 @@ class GoofishClient(XianyuClient):
         self.since = since
         self.baseline = baseline
 
-    async def scan(self):
+    async def pages(self, limit, anchors):
         rows = {}
-        more = False
-        for page in range(1, 4):
+        for page in range(1, limit + 1):
             res = await self.api.post(
                 SOLD,
                 {
@@ -238,37 +145,29 @@ class GoofishClient(XianyuClient):
                     "rowsPerPage": 10,
                 },
             )
-            items = res.get("items")
-            flag = str(res.get("nextPage", "")).lower()
-            if str(res.get("totalCount")) == "0" and not items and not flag:
-                flag = "false"
-            if items is None and str(res.get("totalCount")) == "0":
-                items = []
-            if (
-                not isinstance(items, list)
-                or len(items) > 10
-                or flag not in ("0", "false", "1", "true")
-                or (not items and flag in ("1", "true"))
-                or (page == 1 and not items and str(res.get("totalCount", 0)) != "0")
-                or (items and str(res.get("totalCount")) == "0")
-            ):
-                raise WebError("已售订单分页结构异常，请核对网页端")
-            for row in items:
-                if not isinstance(row, dict) or not NUMERIC.fullmatch(
-                    str(row.get("bizOrderId", ""))
-                ):
-                    raise WebError("订单格式无法识别")
-                key = str(row["bizOrderId"])
+            batch, more = read_page(res, page)
+            for key, row in batch.items():
                 if key in rows:
-                    raise WebError("订单分页重复或状态变化，请重新检测")
-                if str(row.get("orderStatus")) not in set("12345678"):
-                    raise WebError("发现无法识别的订单状态")
+                    if rows[key] != row:
+                        raise WebError("订单跨页信息冲突，已停止")
+                    # New sales can move an identical row over a page boundary.
+                    raise PageOverlap()
                 rows[key] = row
-            more = flag in ("1", "true")
             if not more or (
-                self.since and items and 0 < created(items[-1]) <= self.since
+                page >= 3 and anchors is not None and not anchors.isdisjoint(rows)
             ):
                 break
+        return rows, more
+
+    async def scan(self, *, pages=3, anchors=None):
+        try:
+            rows, more = await self.pages(pages, anchors)
+        except PageOverlap:
+            # Never combine two different snapshots or ingest a partial page.
+            try:
+                rows, more = await self.pages(pages, anchors)
+            except PageOverlap:
+                raise Temporary() from None
         self.preview = [
             {
                 "tail": key[-4:],
@@ -293,28 +192,57 @@ class GoofishClient(XianyuClient):
         )
         return rows
 
+    def untracked(self, rows, known):
+        report = []
+        for key, r in rows.items():
+            if key in known or str(r["orderStatus"]) != "2":
+                continue
+            item = str(r.get("auctionId", ""))
+            report.append(
+                {
+                    "tail": key[-4:],
+                    "item_id": item if NUMERIC.fullmatch(item) else "—",
+                    "reason": "开启前已有订单"
+                    if key in self.baseline
+                    else (
+                        exclusion(r, self.seller, self.since)
+                        or (
+                            "等待轮询，请先核对" if self.since else "只读监听期间未入队"
+                        )
+                    ),
+                }
+            )
+        return report
+
+    def events(self, rows):
+        return [
+            Event(
+                kind="paid",
+                order_id=key,
+                item_id=str(row["auctionId"]),
+                buyer_id=str(row["buyerId"]),
+            )
+            for key, row in rows.items()
+            if self.since
+            and key not in self.baseline
+            and eligible(row, self.seller, self.since)
+        ]
+
     async def poll(self, cookie, cursor):
         rows = await self.scan()
         await self.persist()
-        events = []
-        if self.since:
-            for key, row in rows.items():
-                if key not in self.baseline and eligible(row, self.seller, self.since):
-                    events.append(
-                        Event(
-                            kind="paid",
-                            order_id=key,
-                            item_id=str(row["auctionId"]),
-                            buyer_id=str(row["buyerId"]),
-                        )
-                    )
-        return Batch(cursor="", events=events)
+        return Batch(cursor="", events=self.events(rows))
+
+    async def lookup(self, key):
+        rows = await self.scan()
+        if key not in rows and self.more:
+            rows = await self.scan(pages=10, anchors={key})
+        return rows.get(key)
 
     async def verify(self, key, item, buyer):
         if self.stopping.is_set() or not self.since or key in self.baseline:
             raise Hold()
-        rows = await self.scan()
-        row = rows.get(key)
+        row = await self.lookup(key)
         if (
             self.stopping.is_set()
             or not row
@@ -383,7 +311,7 @@ class GoofishClient(XianyuClient):
         for delay in (0, 1, 3):
             if delay:
                 await asyncio.sleep(delay)
-            updated = (await self.scan()).get(key)
+            updated = await self.lookup(key)
             if not updated or str(updated.get("orderStatus")) != "2":
                 break
             if not eligible(updated, self.seller, self.since):

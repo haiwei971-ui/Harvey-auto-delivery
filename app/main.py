@@ -25,14 +25,17 @@ from .database import (
     Database,
     History,
     Notice,
+    OrderCheck,
     OrderLog,
     ProductRule,
+    SyncState,
     record,
     stock,
 )
 from .delivery_service import DeliveryService
 from .goofish_client import GoofishClient
 from .notifier import Channel, notify, target
+from .reconciliation import view as check_view
 from .security import SESSION_TTL, Access, ApiGuard, require_master
 from .xianyu_client import Event, GatewayClient, Identifier, MockClient
 
@@ -111,7 +114,7 @@ def create_app(config=None, client=None, workers=True):
             if workers:
                 await service.start()
             else:
-                await service.probe(refresh=True)
+                await service.boot()
             yield
         finally:
             if service:
@@ -158,8 +161,8 @@ def create_app(config=None, client=None, workers=True):
 
     @app.get("/healthz")
     async def health():
-        if any(t.done() for t in app.state.service.tasks):
-            raise HTTPException(503, "后台任务意外停止")
+        if any(not x["healthy"] for x in app.state.service.worker_status()):
+            raise HTTPException(503, "后台任务延迟或停止")
         async with app.state.service.db.session() as s:
             await s.execute(select(1))
         return {"ok": True}
@@ -184,6 +187,10 @@ def create_app(config=None, client=None, workers=True):
 
     attention = ("review", "im_only", "held", "empty", "unmapped")
     done = ("sent", "confirmed", "ignored")
+    discrepancy = OrderLog.order_id.in_(
+        select(OrderCheck.order_id).where(OrderCheck.attention.is_(True))
+    )
+    needs_action = OrderLog.status.in_(attention) | discrepancy
 
     def history_view(e):
         return {"at": e.at, "action": e.action, "item_id": e.item_id, "count": e.count}
@@ -240,9 +247,7 @@ def create_app(config=None, client=None, workers=True):
             )
             return {
                 "attention": await s.scalar(
-                    select(func.count())
-                    .select_from(OrderLog)
-                    .where(OrderLog.status.in_(attention))
+                    select(func.count()).select_from(OrderLog).where(needs_action)
                 ),
                 "activity": [
                     history_view(row)
@@ -253,6 +258,13 @@ def create_app(config=None, client=None, workers=True):
                         .limit(15)
                     )
                 ],
+                "connection": svc.connection.stats(await s.get(SyncState, 1)),
+                "workers": svc.worker_status(),
+                "discrepancies": await s.scalar(
+                    select(func.count())
+                    .select_from(OrderCheck)
+                    .where(OrderCheck.attention.is_(True))
+                ),
                 "mock": svc.db.config.mock,
                 "web": svc.web.summary if svc.web else None,
                 "online": svc.online,
@@ -279,7 +291,7 @@ def create_app(config=None, client=None, workers=True):
                     }
                     for p in items
                 ],
-                "jobs": [job_view(j) for j in jobs[:50]],
+                "jobs": await jobs_view(s, jobs[:50]),
                 "has_more": len(jobs) > 50,
                 "notices": [
                     {
@@ -304,10 +316,24 @@ def create_app(config=None, client=None, workers=True):
             "finished_at": j.finished_at,
         }
 
+    async def jobs_view(s, jobs):
+        if not jobs:
+            return []
+        checks = {
+            r.order_id: check_view(r)
+            for r in await s.scalars(
+                select(OrderCheck).where(
+                    OrderCheck.attention.is_(True),
+                    OrderCheck.order_id.in_([j.order_id for j in jobs]),
+                )
+            )
+        }
+        return [{**job_view(j), "check": checks.get(j.order_id)} for j in jobs]
+
     @api.get("/orders")
     async def orders(
         q: str = Query("", max_length=110),
-        scope: Literal["all", "pending", "attention"] = "all",
+        scope: Literal["all", "pending", "attention", "differences"] = "all",
         status: Literal[
             "all",
             "sent",
@@ -330,7 +356,9 @@ def create_app(config=None, client=None, workers=True):
             .where(OrderLog.status != "ignored")
         )
         if scope == "attention":
-            query = query.where(OrderLog.status.in_(attention))
+            query = query.where(needs_action)
+        if scope == "differences":
+            query = query.where(discrepancy)
         if scope == "pending":
             query = query.where(OrderLog.status.not_in(done))
         if status != "all":
@@ -349,7 +377,7 @@ def create_app(config=None, client=None, workers=True):
                 )
             ).all()
             return {
-                "jobs": [job_view(j) for j in rows[:50]],
+                "jobs": await jobs_view(s, rows[:50]),
                 "has_more": len(rows) > 50,
             }
 
@@ -370,11 +398,23 @@ def create_app(config=None, client=None, workers=True):
             )
             return {
                 **job_view(row),
+                "check": check_view(await s.get(OrderCheck, order_id)),
                 "card_id": await s.scalar(
                     select(CardKey.id).where(CardKey.order_id == order_id)
                 ),
                 "history": [history_view(e) for e in timeline],
             }
+
+    @api.post("/orders/reconcile")
+    async def reconcile(svc=service_dep):
+        if not svc.web:
+            raise HTTPException(404)
+        result = await svc.reconcile()
+        if result == "cooldown":
+            raise HTTPException(429, "请在上次批量核对开始 30 秒后再试")
+        if result == "offline":
+            raise HTTPException(409, "未完成平台对账，请检查连接状态")
+        return result
 
     @api.post("/orders/recheck")
     async def recheck(data: OrderRef, svc=service_dep):
@@ -399,11 +439,17 @@ def create_app(config=None, client=None, workers=True):
 
     @api.post("/resolve")
     async def resolve(data: Resolve, svc=service_dep):
-        async with svc.db.write() as s:
+        async with svc.control, svc.db.write() as s:
             job = await s.get(OrderLog, data.order_id)
             if not job:
                 raise HTTPException(404, "未找到订单")
-            if job.status in {"review", "im_only", "held"} and data.action == "confirm":
+            check = await s.get(OrderCheck, job.order_id)
+            if (
+                job.status in {"review", "im_only", "held"}
+                or (job.status == "sent" and check and check.attention)
+            ) and data.action == "confirm":
+                if check:
+                    check.attention = False
                 record(s, "manual.confirm", order=job.order_id, item=job.item_id)
                 job.status = "confirmed"
                 job.finished_at = time.time()

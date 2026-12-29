@@ -36,6 +36,10 @@ class Batch(BaseModel):
     events: list[Event] = Field(max_length=100)
 
 
+class Temporary(Exception):
+    """Transient transport interruption. Never authorizes repeating a write."""
+
+
 class Offline(Exception):
     """Stop all new sends until the operator refreshes credentials."""
 
@@ -101,6 +105,8 @@ class GatewayClient(XianyuClient):
         )
         if response.status_code in {401, 403, 423, 429}:
             raise Offline()
+        if response.status_code in {408, 500, 502, 503, 504}:
+            raise Temporary()
         response.raise_for_status()
         data = response.json()
         if data.get("status") in {"expired", "blocked", "risk"}:
