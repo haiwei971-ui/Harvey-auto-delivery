@@ -53,6 +53,13 @@ class Platform:
         self.broken = ""
         self.rotated = False
 
+    def order(self, key):
+        # Several orders can share one buyer, item and conversation.
+        matches = [r for r in self.rows if str(r["bizOrderId"]) == str(key)]
+        if len(matches) != 1:
+            raise AssertionError("synthetic order missing or ambiguous")
+        return matches[0]
+
     def handler(self, req):
         assert req.url.host == "h5api.m.goofish.com"
         assert req.method == "POST"
@@ -115,9 +122,10 @@ class Platform:
             if self.broken == "timeout":
                 raise httpx.ReadTimeout("synthetic")
             if self.broken != "unchanged":
-                self.rows[0]["orderStatus"] = 3
+                row = self.order(body["orderId"])
+                row["orderStatus"] = 3
                 if self.broken != "contradiction":
-                    self.rows[0]["orderStatusMsg"] = "卖家已发货，等待买家确认收货"
+                    row["orderStatusMsg"] = "卖家已发货，等待买家确认收货"
             data = {}
         else:
             raise AssertionError("unexpected API")
@@ -141,11 +149,12 @@ class Platform:
             assert "fake-cookie" not in str(request)
         elif path == "/r/SingleChatConversation/create":
             pair = request["body"][0].copy()
+            self.chat_order = pair["extension"]["orderId"]
             pair["cid"] = "901@goofish"
             if self.broken == "recipient":
                 pair["pairSecond"] = "118@goofish"
             if self.broken == "late-refund":
-                self.rows[0]["fastRefund"] = True
+                self.order(self.chat_order)["fastRefund"] = True
             if self.broken == "missing-order":
                 pair["extension"].pop("orderId")
             if self.broken == "missing-item":
@@ -182,7 +191,7 @@ class Platform:
             if self.broken == "missing-cid":
                 del body["cid"]
             if self.broken == "after-ack":
-                self.rows[0]["orderStatusMsg"] = "申请退款"
+                self.order(self.chat_order)["orderStatusMsg"] = "申请退款"
         else:
             raise AssertionError("unexpected RPC")
         self.frames.append({"headers": {"mid": mid}, "code": 200, "body": body})

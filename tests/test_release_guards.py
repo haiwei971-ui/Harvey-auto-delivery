@@ -1,5 +1,6 @@
 """Offline seller regression cases. All checks are required on every build."""
 
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -260,3 +261,54 @@ class SellerReview(DirectFixture, unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.status_code, 403)
         self.assertEqual((await self.catalog())[0]["threshold"], 5)
+
+    async def test_mixed_page_same_buyer_only_shipping_eligible_order(self):
+        await self.enable()
+        self.remote.rows = [
+            sold("810001", attrs={"refundInfo": {"status": "open"}}),
+            sold("810002"),
+        ]
+        for _ in range(2):
+            await self.svc.poll()
+            await self.svc.step()
+        d = await self.dash()
+        self.assertEqual([v["orderId"] for v in self.remote.consign], ["810002"])
+        self.assertEqual((len(self.remote.sent), d["deliverable_stock"]), (1, 1))
+        self.assertEqual(
+            [(j["order_id"], j["status"]) for j in d["jobs"]], [("810002", "sent")]
+        )
+        self.assertEqual(
+            [o["tail"] for o in d["web"]["untracked_snapshot"]["orders"]], ["0001"]
+        )
+        self.assertEqual([r["orderStatus"] for r in self.remote.rows], [2, 3])
+
+    async def test_switching_to_fixed_preserves_only_physical_stock(self):
+        await self.enable()
+        for mode, expected in (("fixed", 0), ("card", 2)):
+            rule = (await self.c.get("/api/products/" + PRODUCT)).json()
+            rule.update(
+                mode=mode, template="test {card}" if mode == "card" else "guide"
+            )
+            r = await self.c.put("/api/products", json=rule)
+            self.assertEqual(r.status_code, 200)
+            d = await self.dash()
+            self.assertEqual((d["stock"], d["deliverable_stock"]), (2, expected))
+
+    async def test_simultaneous_batch_edits_commit_only_one_full_selection(self):
+        items = await self.batch_setup()
+
+        async def save(n):
+            r = await self.c.put(
+                "/api/products/batch",
+                json=dict(rules=items, threshold=n, unit_cost=f"{n}.10"),
+            )
+            return r.status_code
+
+        values = [3, 8]
+        result = await asyncio.gather(*(save(n) for n in values))
+        self.assertEqual(sorted(result), [200, 409])
+        n = values[result.index(200)]
+        self.assertEqual(
+            [(p["threshold"], p["unit_cost"]) for p in await self.catalog()],
+            [(n, f"{n}.10")] * 2,
+        )
