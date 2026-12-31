@@ -152,7 +152,7 @@ class UpgradeTest(unittest.TestCase):
     def test_apply_mock_project_only(self):
         u.upgrade(self.source, True)
         self.assertEqual(Path(".hc/version").read_text().strip(), "0.2.2")
-        self.assertEqual(Path(".hc/build").read_text().strip(), "0.2.2-beta.1")
+        self.assertEqual(Path(".hc/build").read_text().strip(), "0.2.2-beta.3")
         self.assertTrue(Path(".hc/manifest").read_text().strip())
         self.assertEqual(Path("app/worker.py").read_text(), "new worker")
         self.assertEqual(self.secrets, {p: p.read_bytes() for p in self.secrets})
