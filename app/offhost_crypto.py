@@ -181,18 +181,19 @@ def snapshot_seat_volume(seat_root: Path, slot: str, data_key: str) -> tuple[dic
         )
         seat_summary["membership"] = True
 
-    audit = seat_root / "seat_audit.jsonl"
-    if audit.is_symlink():
-        raise ValueError(f"{slot} 审计日志路径异常")
-    if audit.is_file():
-        files[f"seats/{slot}/seat_audit.hce"] = seal_metadata(
-            data_key, f"{slot}:audit", audit.read_bytes()
-        )
-        seat_summary["audit"] = True
+    for suffix in ("", ".1"):
+        audit = seat_root / ("seat_audit.jsonl" + suffix)
+        if audit.is_symlink():
+            raise ValueError(f"{slot} 审计日志路径异常")
+        if audit.is_file():
+            files[f"seats/{slot}/seat_audit{suffix}.hce"] = seal_metadata(
+                data_key, f"{slot}:audit{suffix}", audit.read_bytes()
+            )
+            seat_summary["audit" + suffix] = True
 
     for mode in ("mock", "web"):
         db_file = seat_root / mode / "store.db"
-        if db_file.is_symlink():
+        if db_file.parent.is_symlink() or db_file.is_symlink():
             raise ValueError(f"{slot} {mode} 数据库路径异常")
         if not db_file.is_file():
             continue
@@ -208,7 +209,11 @@ def snapshot_seat_volume(seat_root: Path, slot: str, data_key: str) -> tuple[dic
         try:
             snap = backup_store.create(db, "manual")
             snap_path = backup_store.location(db, snap["name"])
-            files[f"seats/{slot}/{mode}/{snap['name']}"] = snap_path.read_bytes()
+            try:
+                files[f"seats/{slot}/{mode}/{snap['name']}"] = snap_path.read_bytes()
+            finally:
+                # Do not accumulate a new full manual copy on every off-host export.
+                snap_path.unlink(missing_ok=True)
             seat_summary["databases"][mode] = {
                 "snapshot": snap["name"],
                 "orders": snap["orders"],
@@ -220,6 +225,36 @@ def snapshot_seat_volume(seat_root: Path, slot: str, data_key: str) -> tuple[dic
     return seat_summary, files
 
 
+def _require_databases(slot, summary, live):
+    dbs = summary.get("databases", {})
+    if summary.get("slot") != slot or "mock" not in dbs or set(dbs) - {"mock", "web"}:
+        raise ValueError(f"{slot} 缺少模拟库或清单异常")
+    if live and (not summary.get("membership") or "web" not in dbs):
+        raise ValueError(f"{slot} 缺少实单库或会员信息")
+
+
+def _read_staged_seat(stage, slot, summary):
+    names = []
+    if summary.get("membership"):
+        names.append("membership.hce")
+    for suffix in ("", ".1"):
+        if summary.get("audit" + suffix):
+            names.append(f"seat_audit{suffix}.hce")
+    for mode, info in summary["databases"].items():
+        name = info.get("snapshot", "")
+        if not re.fullmatch(backup_store.NAME, name):
+            raise ValueError("暂存快照名称异常")
+        names.append(f"{mode}/{name}")
+    files = {}
+    for name in names:
+        entry = f"seats/{slot}/{name}"
+        path = stage / entry
+        if not path.is_file() or path.resolve() != stage.resolve() / entry:
+            raise ValueError(f"{slot} 暂存快照缺失或路径异常")
+        files[entry] = path.read_bytes()
+    return files
+
+
 def build_offhost_files(
     install_root: Path,
     seat_roots: dict[str, Path],
@@ -228,6 +263,7 @@ def build_offhost_files(
     *,
     ops_root: Path | None = None,
     stamp: str = "",
+    staged: Path | None = None,
 ) -> dict:
     """Export separated encrypted data bundle (.zip) and key custody file (.hck)."""
     hc = install_root / ".hc"
@@ -236,6 +272,8 @@ def build_offhost_files(
     envs = {"ops": parse_env_text((hc / "ops.env").read_text("utf-8"))}
     for slot in SLOTS:
         envs[slot] = parse_env_text((hc / f"{slot}.env").read_text("utf-8"))
+        if envs[slot].get("HC_CONTROL") != envs["ops"].get("CONTROL_" + slot):
+            raise ValueError(f"{slot} 控制密钥与运营配置不匹配")
     key_blob = seal_key_file(envs, passphrase)
     key_set_id = compute_key_set_id(envs)
     operator_secret = envs["ops"]["HC_OPERATOR"]
@@ -257,10 +295,11 @@ def build_offhost_files(
     live_path = hc / "live.json"
     if live_path.is_symlink():
         raise ValueError("live.json 路径异常")
+    live_sellers = {}
     has_live = live_path.is_file()
     if has_live:
         live_raw = live_path.read_bytes()
-        validate_live_config(json.loads(live_raw.decode("utf-8")))
+        live_sellers = validate_live_config(json.loads(live_raw.decode("utf-8")))
         entries["config/live.hce"] = seal_metadata(operator_secret, "ops:live", live_raw)
 
     has_ops_state = False
@@ -274,19 +313,35 @@ def build_offhost_files(
             )
             has_ops_state = True
 
+
+        for suffix in ("", ".1"):
+            audit = ops_root / ("ops_audit.jsonl" + suffix)
+            if audit.is_symlink():
+                raise ValueError("运营审计路径异常")
+            if audit.is_file():
+                entries[f"config/ops_audit{suffix}.hce"] = seal_metadata(
+                    operator_secret, f"ops:audit{suffix}", audit.read_bytes()
+                )
+
     seats_manifest = {}
     for slot in SLOTS:
-        if slot not in seat_roots:
-            raise ValueError(f"缺少 {slot} 数据目录")
-        summary, seat_files = snapshot_seat_volume(
-            seat_roots[slot], slot, envs[slot]["HC_DATA_KEY"]
-        )
+        if staged is not None:
+            summary = json.loads((staged / f"{slot}.json").read_text("utf-8"))
+            _require_databases(slot, summary, slot in live_sellers)
+            seat_files = _read_staged_seat(staged, slot, summary)
+        else:
+            if slot not in seat_roots:
+                raise ValueError(f"缺少 {slot} 数据目录")
+            summary, seat_files = snapshot_seat_volume(
+                seat_roots[slot], slot, envs[slot]["HC_DATA_KEY"]
+            )
+            _require_databases(slot, summary, slot in live_sellers)
         seats_manifest[slot] = summary
         entries.update(seat_files)
 
     created_at = int(time.time())
     manifest = {
-        "format": 1,
+        "format": 2,
         "created_at": created_at,
         "exporter_version": VERSION,
         "exporter_build": BUILD,
@@ -314,6 +369,7 @@ def build_offhost_files(
         for name in sorted(entries)
     ).encode("utf-8")
     entries["SHA256SUMS"] = sums
+    entries["index.hce"] = seal_metadata(operator_secret, "ops:index", sums)
 
     dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if dest_dir.is_symlink():
@@ -429,12 +485,17 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
             raise ValueError("数据备份包缺少清单或校验文件")
         if len(set(names)) != len(names):
             raise ValueError("数据备份包存在重复条目")
+        sums = zf.read("SHA256SUMS")
         checks = {}
-        for line in zf.read("SHA256SUMS").decode("utf-8").splitlines():
+        for line in sums.decode("utf-8").splitlines():
             if len(line) < 67 or line[64:66] != "  ":
                 raise ValueError("SHA256SUMS 格式无效")
+            if line[66:] in checks or line[66:] in ("SHA256SUMS", "index.hce"):
+                raise ValueError("SHA256SUMS 包含重复或保留文件名")
             checks[line[66:]] = line[:64]
-        if set(names) != set(checks) | {"SHA256SUMS"}:
+        indexed = "index.hce" in names
+        extras = {"SHA256SUMS", "index.hce"} if indexed else {"SHA256SUMS"}
+        if set(names) != set(checks) | extras:
             raise ValueError("包内文件列表与 SHA256SUMS 不一致")
         blobs = {}
         for name, expected_hash in checks.items():
@@ -446,11 +507,15 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
                 raise ValueError(f"文件校验失败: {name}")
             blobs[name] = raw
 
-    manifest = json.loads(blobs["manifest.json"].decode("utf-8"))
-    if manifest.get("format") != 1:
-        raise ValueError("不支持的备份包格式版本")
-    if not hmac.compare_digest(manifest.get("key_set_id", ""), key_data["key_set_id"]):
-        raise ValueError("密钥包与数据备份包不匹配（key_set_id 不一致）")
+        manifest = json.loads(blobs["manifest.json"].decode("utf-8"))
+        if not hmac.compare_digest(manifest.get("key_set_id", ""), key_data["key_set_id"]):
+            raise ValueError("密钥包与数据备份包不匹配（key_set_id 不一致）")
+        if indexed and manifest.get("format") == 2:
+            index = open_metadata(operator_secret, "ops:index", zf.read("index.hce"))
+            if not hmac.compare_digest(index, sums):
+                raise ValueError("备份包清单认证失败")
+        elif indexed or manifest.get("format") != 1 or manifest.get("exporter_build") != "0.2.2-beta.1":
+            raise ValueError("备份包格式或认证清单异常")
 
     live_sellers = {}
     if manifest.get("has_live") or "config/live.hce" in blobs:
@@ -462,8 +527,18 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
     if manifest.get("has_ops_monitor") or "config/ops_monitor.hce" in blobs:
         if "config/ops_monitor.hce" not in blobs:
             raise ValueError("缺少运营监控加密配置")
-        open_metadata(operator_secret, "ops:monitor", blobs["config/ops_monitor.hce"])
+        from .ops_monitor import _open
 
+        state = json.loads(open_metadata(operator_secret, "ops:monitor", blobs["config/ops_monitor.hce"]))
+        for key in ("endpoint", "heartbeat_url"):
+            _open(operator_secret, state.get(key, ""))
+
+    for suffix in ("", ".1"):
+        key = f"config/ops_audit{suffix}.hce"
+        if key in blobs:
+            for row in open_metadata(operator_secret, f"ops:audit{suffix}", blobs[key]).splitlines():
+                if row.strip() and not isinstance(json.loads(row), dict):
+                    raise ValueError("运营审计记录异常")
     verified_seats = {}
     total_dbs = 0
     for slot in SLOTS:
@@ -471,6 +546,7 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
         seat_meta = manifest.get("seats", {}).get(slot)
         if not isinstance(seat_meta, dict):
             raise ValueError(f"清单缺少 {slot} 记录")
+        _require_databases(slot, seat_meta, slot in live_sellers)
         m_key = f"seats/{slot}/membership.hce"
         has_membership = m_key in blobs
         if has_membership != bool(seat_meta.get("membership")):
@@ -481,11 +557,15 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
             )
             if m_plain.get("slot") != slot:
                 raise ValueError(f"{slot} membership 席位标识不符")
-        a_key = f"seats/{slot}/seat_audit.hce"
-        if a_key in blobs:
-            for row in open_metadata(data_key, f"{slot}:audit", blobs[a_key]).decode("utf-8").splitlines():
-                if row.strip() and json.loads(row).get("slot") != slot:
-                    raise ValueError(f"{slot} 审计日志归属不符")
+        for suffix in ("", ".1"):
+            a_key = f"seats/{slot}/seat_audit{suffix}.hce"
+            if (a_key in blobs) != bool(seat_meta.get("audit" + suffix)):
+                raise ValueError(f"{slot} 审计清单异常")
+            if a_key in blobs:
+                audit = open_metadata(data_key, f"{slot}:audit{suffix}", blobs[a_key])
+                for row in audit.splitlines():
+                    if row.strip() and json.loads(row).get("slot") != slot:
+                        raise ValueError(f"{slot} 审计日志归属不符")
 
         db_results = {}
         for mode, info in (seat_meta.get("databases") or {}).items():
@@ -510,6 +590,7 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
 
     return {
         "ok": True,
+        "authenticated_index": indexed,
         "installed_version": manifest.get("installed_version"),
         "exporter_build": manifest.get("exporter_build"),
         "key_set_id": key_data["key_set_id"][:16],
@@ -532,94 +613,23 @@ def _cli():
             target.write_bytes(content)
         (out_dir / f"{slot}.json").write_text(json.dumps(summary), "utf-8")
         return
+    if cmd == "snapshot-ops":
+        source, dest = Path(sys.argv[2]), Path(sys.argv[3])
+        for name in ("ops_monitor.json", "ops_audit.jsonl", "ops_audit.jsonl.1"):
+            file = source / name
+            if file.is_symlink():
+                raise ValueError("运营配置路径异常")
+            if file.is_file():
+                shutil.copyfile(file, dest / name)
+        return
     if cmd == "assemble":
-        install_root = Path(sys.argv[2])
-        stage_dir = Path(sys.argv[3])
-        dest_dir = Path(sys.argv[4])
-        hc = install_root / ".hc"
-        envs = {"ops": parse_env_text((hc / "ops.env").read_text("utf-8"))}
-        for s in SLOTS:
-            envs[s] = parse_env_text((hc / f"{s}.env").read_text("utf-8"))
-        key_blob = seal_key_file(envs, passphrase)
-        key_set_id = compute_key_set_id(envs)
-        operator_secret = envs["ops"]["HC_OPERATOR"]
-        entries: dict[str, bytes] = {}
-        for rel, target in (
-            ("config/version", hc / "version"),
-            ("config/build", hc / "build"),
-            ("config/original-project", hc / "original-project"),
-            ("config/compose.vps.yml", install_root / "compose.vps.yml"),
-        ):
-            if target.is_file() and not target.is_symlink():
-                entries[rel] = target.read_bytes()
-        has_live = (hc / "live.json").is_file()
-        if has_live:
-            raw = (hc / "live.json").read_bytes()
-            validate_live_config(json.loads(raw.decode("utf-8")))
-            entries["config/live.hce"] = seal_metadata(operator_secret, "ops:live", raw)
-        ops_cfg = stage_dir / "ops_monitor.json"
-        has_ops_state = ops_cfg.is_file()
-        if has_ops_state:
-            entries["config/ops_monitor.hce"] = seal_metadata(
-                operator_secret, "ops:monitor", ops_cfg.read_bytes()
-            )
-        seats_manifest = {}
-        for s in SLOTS:
-            seats_manifest[s] = json.loads((stage_dir / f"{s}.json").read_text("utf-8"))
-            seat_folder = stage_dir / "seats" / s
-            if seat_folder.is_dir():
-                for f in seat_folder.rglob("*"):
-                    if f.is_file():
-                        entries[f.relative_to(stage_dir).as_posix()] = f.read_bytes()
-        created_at = int(time.time())
-        manifest = {
-            "format": 1,
-            "created_at": created_at,
-            "exporter_version": VERSION,
-            "exporter_build": BUILD,
-            "installed_version": entries["config/version"].decode("utf-8").strip(),
-            "key_set_id": key_set_id,
-            "has_live": has_live,
-            "has_ops_monitor": has_ops_state,
-            "seats": seats_manifest,
-        }
-        entries["manifest.json"] = (
-            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        ).encode("utf-8")
-        sums = "".join(
-            f"{hashlib.sha256(entries[name]).hexdigest()}  {name}\n"
-            for name in sorted(entries)
-        ).encode("utf-8")
-        entries["SHA256SUMS"] = sums
-        tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime(created_at)) + "-" + secrets.token_hex(3)
-        bundle_path = dest_dir / f"harvey-offhost-{tag}.zip"
-        keys_path = dest_dir / f"harvey-keys-{tag}.hck"
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            for name in sorted(entries):
-                info = zipfile.ZipInfo(name, (2026, 12, 31, 0, 0, 0))
-                info.external_attr = 0o100600 << 16
-                info.create_system = 3
-                zf.writestr(info, entries[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        bundle_bytes = buf.getvalue()
-        for out_path, payload in ((bundle_path, bundle_bytes), (keys_path, key_blob)):
-            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                os.fchmod(f.fileno(), 0o600)
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-        print(
-            json.dumps(
-                {
-                    "bundle": bundle_path.name,
-                    "bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
-                    "keys": keys_path.name,
-                    "keys_sha256": hashlib.sha256(key_blob).hexdigest(),
-                    "key_set_id": key_set_id[:16],
-                }
-            )
+        install, stage, dest = map(Path, sys.argv[2:5])
+        result = build_offhost_files(
+            install, {}, passphrase, dest, ops_root=stage, staged=stage
         )
+        for key in ("bundle", "keys"):
+            result[key] = Path(result[key]).name
+        print(json.dumps(result))
         return
     if cmd == "verify":
         res = verify_offhost_bundle(Path(sys.argv[2]), Path(sys.argv[3]), passphrase)
