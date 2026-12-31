@@ -1144,6 +1144,8 @@ def create_app(config=None, client=None, workers=True, store=None):
         async with svc.notification_lock, svc.db.write() as s:
             record(s, "settings.saved")
             a = await s.get(Account, 1)
+            if store and a.channel != "off" and data.channel == "off":
+                require_master(request)
             endpoint = chat = ""
             if data.channel != "off":
                 endpoint = data.endpoint
