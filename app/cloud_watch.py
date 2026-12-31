@@ -6,6 +6,9 @@ import time
 import urllib.request
 
 
+VERSION = "0.2.2"
+
+
 class LocalOnly(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_):
         return None
@@ -23,7 +26,7 @@ def check(port, kind="", suffix=""):
                 and data.get("ok") is True
                 and (
                     not kind
-                    or (data.get("service") == kind and data.get("version") == "0.2.1")
+                    or (data.get("service") == kind and data.get("version") == VERSION)
                 )
             )
     except Exception:
@@ -59,7 +62,7 @@ def watch(seconds, cohost=True):
         if state != last or now >= report or now >= end:
             stamp = time.strftime("%m-%d %H:%M:%S", time.gmtime(time.time() + 28800))
             print(
-                f"北京时间 {stamp} · 已观察 {int(now - start)} 秒 · {polls} 次检查 · 异常 {errors} 次 · {state} · Cloud 0.2.1 · 最大间隔 {longest:.1f} 秒",
+                f"北京时间 {stamp} · 已观察 {int(now - start)} 秒 · {polls} 次检查 · 异常 {errors} 次 · {state} · Cloud {VERSION} · 最大间隔 {longest:.1f} 秒",
                 flush=True,
             )
             report = now + 3600

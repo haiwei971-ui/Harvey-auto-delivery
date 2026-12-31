@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Harvey Cloud 0.2.1 · 仅用于 harvey-cloud-020 的 Docker 连接器。
+"""Harvey Cloud 0.2.2 · 仅用于 harvey-cloud-020 的 Docker 连接器。
 在 Ubuntu VPS 上按运维手册设置 HC_DOMAIN、HC_TUNNEL_ID 后，运行 python3 -I deploy/tunnel.py start
 check 只读预检，status 查看连接，verify 检查公网，stop 停止本工具的连接器。
 不更改原项目、Compose 配置、主机监听端口、DNS 或其他隧道。
@@ -35,7 +35,8 @@ NET = "harveycloud020_front"
 PORTAL = "harveycloud020-portal-1"
 MANAGED = "harveycloud020-tunnel"
 LABEL = "com.harvey.cloud.tunnel"
-IMAGE = "cloudflare/cloudflared:latest"
+VERSION = "0.2.2"
+IMAGE = "cloudflare/cloudflared:2026.12.2"
 HOME = Path("/etc/harvey-cloud-020-tunnel")
 TOKEN = HOME / "token"
 UID = 65532
@@ -99,7 +100,7 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 def fetch(url):
     client = request.build_opener(request.ProxyHandler({}), NoRedirect())
-    client.addheaders = [("User-Agent", "HarveyCloud-HealthCheck/0.2.1")]
+    client.addheaders = [("User-Agent", f"HarveyCloud-HealthCheck/{VERSION}")]
     try:
         with client.open(url, timeout=7) as res:
             return res.status, res.read(4096)
@@ -122,7 +123,7 @@ def health(base, kind=None):
     need(isinstance(d, dict) and d.get("ok") is True, f"{base} 服务未就绪")
     if kind:
         need(
-            d.get("service") == kind and d.get("version") == "0.2.1",
+            d.get("service") == kind and d.get("version") == VERSION,
             f"{base} 的服务身份或版本不符，请立即核对路由",
         )
 

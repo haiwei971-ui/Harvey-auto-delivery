@@ -1,7 +1,7 @@
 name: harveycloud020https
 services:
   https:
-    image: caddy:2-alpine
+    image: caddy:2.10.0-alpine
     environment:
       HC_DOMAIN: "${HC_DOMAIN:-localhost}"
     network_mode: host

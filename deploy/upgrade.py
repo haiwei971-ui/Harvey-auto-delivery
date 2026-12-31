@@ -1,27 +1,169 @@
-"""Upgrade the 0.2.0 mock fleet in place. Never reinitialize membership or secrets."""
+"""In-place fleet upgrader for 0.2.0 mock fleets and 0.2.1+ mock/live fleets.
+
+Never reinitializes membership, secrets, or .hc/live.json seller bindings.
+"""
 
 import hashlib
+import json
 import os
 import re
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 from . import manager as m
 
-# Exact distributed base configurations, with and without the v1 logo override.
+VERSION = "0.2.2"
+BUILD = "0.2.2-beta.1"
+
+# Exact distributed 0.2.0 base configurations, with and without the v1 logo override.
 OLD_CONFIGS = {
     "e911afafefe4e46d0119f2d673d1ac4f1b291056420d5daa4562e77e070f098c",
     "5731cc8dc35858d850a5442007c5908ab619dab9d90e98739508ab9958681cf0",
     "2f25008f977d13a35629ab1db308f04d34998e41aca0858fa2e7eaeb6dfb2cbe",
     "8bc328a8a120ad36574077f73b03cd6c7c1f0e35e8dbc5a43d9b8e475ed75175",
 }
+MODERN_CONFIGS = {
+    # 0.2.1-beta.1 / 0.2.1-beta.2 compose.vps.yml
+    "821e2283a2125c940c196bad60132202a48c0589525886eb40c4547ca12921ed",
+    # 0.2.2 compose.vps.yml
+    "1476398b41108d869755720ec3bad689f8d53f18dec6bf311092316b98fc1cb7",
+}
 OLD_IMAGE = "harveycloud-beta:0.2.0"
+ROLLBACK_TAG = "harveycloud-rollback:previous"
 WATCH = m.PROJECT + "-watch"
+DRAIN_SECONDS = 65
+
+SEAT_INSPECT_CODE = """
+import json, os, pathlib, sqlite3
+root = pathlib.Path("/data")
+out = {
+    "slot": os.environ.get("HC_SLOT", ""),
+    "live": bool(os.environ.get("HC_SELLER")),
+    "databases": {},
+}
+mem = root / "membership.json"
+if mem.is_file():
+    info = json.loads(mem.read_text())
+    out["maintenance"] = bool(info.get("maintenance"))
+    out["paused"] = bool(info.get("paused"))
+else:
+    out["maintenance"] = False
+    out["paused"] = True
+for mode in ("mock", "web"):
+    p = root / mode / "store.db"
+    if not p.is_file():
+        continue
+    uri = p.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        counts = dict(
+            conn.execute(
+                "SELECT status, count(*) FROM jobs WHERE status IN ('sending','im_ack','review','im_only') GROUP BY status"
+            ).fetchall()
+        ) if "jobs" in tables else {}
+        since = 0.0
+        if mode == "web" and "web_binding" in tables:
+            row = conn.execute("SELECT since FROM web_binding WHERE id=1").fetchone()
+            since = float(row[0] or 0) if row else 0.0
+        out["databases"][mode] = {
+            "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
+            "orders": conn.execute("SELECT count(*) FROM jobs").fetchone()[0] if "jobs" in tables else 0,
+            "used_cards": conn.execute("SELECT count(*) FROM cards WHERE status='used'").fetchone()[0] if "cards" in tables else 0,
+            "withdrawals": conn.execute("SELECT count(*) FROM withdrawals").fetchone()[0] if "withdrawals" in tables else 0,
+            "sending": counts.get("sending", 0),
+            "im_ack": counts.get("im_ack", 0),
+            "review": counts.get("review", 0),
+            "im_only": counts.get("im_only", 0),
+            "since": since,
+        }
+    finally:
+        conn.close()
+print(json.dumps(out))
+"""
+
+SEAT_MAINTENANCE_CODE = """
+import json, os, sys, urllib.request
+action = sys.argv[1]
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/internal/seat",
+    data=json.dumps({"action": action}).encode(),
+    headers={
+        "Authorization": "Bearer " + os.environ["HC_CONTROL"],
+        "Content-Type": "application/json",
+    },
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=20) as r:
+    body = json.loads(r.read(4096))
+    if r.status != 200:
+        raise SystemExit(1)
+print(json.dumps({"maintenance": bool(body.get("store", {}).get("maintenance"))}))
+"""
+
+OFFLINE_BACKUP_CODE = """
+import asyncio, fcntl, json, os, pathlib, secrets, sqlite3
+from contextlib import closing
+from cryptography.fernet import Fernet
+from app import backup_store
+from app.config import Config
+from app.database import Database
+
+root = pathlib.Path("/data")
+key = os.environ["HC_DATA_KEY"]
+results = {}
+for mode in ("mock", "web"):
+    db_path = root / mode / "store.db"
+    if not db_path.is_file():
+        continue
+    lock_path = root / mode / "worker.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with closing(sqlite3.connect(db_path, timeout=10)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "jobs" in tables:
+                bad = conn.execute(
+                    "SELECT status, count(*) FROM jobs WHERE status IN ('sending','im_ack','review','im_only') GROUP BY status"
+                ).fetchall()
+                if bad:
+                    raise RuntimeError("未决订单未排空: " + str(dict(bad)))
+            if mode == "web" and "web_binding" in tables:
+                with conn:
+                    conn.execute("UPDATE web_binding SET since=0, baseline='[]'")
+            uv = conn.execute("PRAGMA user_version").fetchone()[0]
+            orders = conn.execute("SELECT count(*) FROM jobs").fetchone()[0] if "jobs" in tables else 0
+            used_cards = conn.execute("SELECT count(*) FROM cards WHERE status='used'").fetchone()[0] if "cards" in tables else 0
+            withdrawals = conn.execute("SELECT count(*) FROM withdrawals").fetchone()[0] if "withdrawals" in tables else 0
+        cfg = Config(secrets.token_urlsafe(32), root, mock=(mode == "mock"), data_key=key)
+        db = Database(cfg)
+        db.key = key.encode()
+        db.cipher = Fernet(db.key)
+        try:
+            snap = backup_store.create(db, "upgrade")
+            verified = backup_store.verify(db, snap["name"])
+            if verified["orders"] != orders:
+                raise RuntimeError("备份订单数复核不一致")
+        finally:
+            asyncio.run(db.engine.dispose())
+        results[mode] = {
+            "backup": snap["name"],
+            "user_version": uv,
+            "orders": orders,
+            "used_cards": used_cards,
+            "withdrawals": withdrawals,
+        }
+print(json.dumps(results))
+"""
+
+
+def old_image_for(src_version: str) -> str:
+    return OLD_IMAGE if src_version == "0.2.0" else f"harveycloud-beta:{src_version}"
 
 
 def watch_finished():
-    """Check the recorded run, not wall-clock uptime. No watcher mutations."""
+    """Check the recorded 0.2.0 run, not wall-clock uptime. No watcher mutations."""
     state = m.command(
         "docker",
         "inspect",
@@ -35,8 +177,6 @@ def watch_finished():
         "72 小时观察尚未正常结束或曾重启。升级已停止，请用原版 report 检查",
     )
     logs = m.command("docker", "logs", "--tail", "200", WATCH, capture=True)
-    # 0.2.0 records its first poll, hourly progress and the final poll.
-    # Require the entire series, including its cadence, before trusting the total.
     pattern = re.compile(
         r"北京时间 \d{2}-\d{2} \d{2}:\d{2}:\d{2} · 已观察 (\d{1,6}) 秒 · "
         r"([1-9]\d{0,4}) 次检查 · 异常 0 次 · 全部在线"
@@ -63,12 +203,62 @@ def watch_finished():
     )
 
 
-def preflight():
-    watch_finished()
+def validate_live_overlay(mark) -> set[str]:
+    m.need(not m.LIVE.is_symlink(), "实单配置文件路径异常")
+    if not m.LIVE.exists():
+        return set()
+    try:
+        data = json.loads(m.LIVE.read_text())
+    except ValueError:
+        raise RuntimeError("实单配置文件 JSON 无效") from None
     m.need(
-        not Path(".env").exists() and not m.LIVE.exists() and not m.LIVE.is_symlink(),
-        "只支持 0.2.0 模拟席位，实单环境须单独安排升级",
+        isinstance(data, dict)
+        and set(data) == {"services", "networks"}
+        and isinstance(data["services"], dict)
+        and isinstance(data["networks"], dict),
+        "实单配置文件结构异常",
     )
+    live_slots = set()
+    sellers = set()
+    reserved = None
+    for slot, item in data["services"].items():
+        m.need(slot in m.STORES and isinstance(item, dict), "实单席位配置异常")
+        env = item.get("environment") or {}
+        owner = env.get("HC_RESERVED", "")
+        seller = env.get("HC_SELLER", "")
+        if mark is not None:
+            m.need(
+                re.fullmatch(r"[1-9][0-9]{3,30}", owner),
+                "同机原发货卖家保护配置无效",
+            )
+        else:
+            m.need(
+                owner == "standalone" or re.fullmatch(r"[1-9][0-9]{3,30}", owner),
+                "实单保护卖家标识无效",
+            )
+        m.need(
+            env.get("HC_ALLOW_LIVE") == "confirmed"
+            and re.fullmatch(r"[1-9][0-9]{3,30}", seller)
+            and seller != owner,
+            f"{slot.upper()} 实单卖家授权配置无效",
+        )
+        if reserved is None:
+            reserved = owner
+        else:
+            m.need(reserved == owner, "生产卖家保护设置不一致")
+        m.need(seller not in sellers, "卖家重复绑定多个席位")
+        net = "egress" + slot[-1]
+        m.need(
+            item.get("networks") == [net] and net in data["networks"],
+            f"{slot.upper()} 独立出口网络配置异常",
+        )
+        sellers.add(seller)
+        live_slots.add(slot)
+    return live_slots
+
+
+def check_base_files():
+    base = m.ROOT.resolve()
     for file in (
         ".hc",
         ".hc/version",
@@ -79,9 +269,49 @@ def preflight():
     ):
         p = Path(file)
         m.need(
-            not p.is_symlink() and p.exists() and p.resolve() == m.ROOT / file,
+            not p.is_symlink() and p.exists() and p.resolve() == base / file,
             "安装配置缺失或路径异常",
         )
+
+
+def verify_running_containers(old_id: str, src_version: str):
+    for name in m.ALL:
+        flags = m.command(
+            "docker",
+            "inspect",
+            "-f",
+            '{{.Image}} {{.State.Health.Status}} {{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}',
+            m.PROJECT + "-" + name + "-1",
+            capture=True,
+        ).split()
+        expected = [old_id, "healthy"]
+        if name in m.STORES:
+            expected.append(m.PROJECT + "_store" + name[-1])
+            env = Path(".hc", name.upper() + ".env").read_text().splitlines()
+            m.need(
+                "HC_SLOT=" + name.upper() in env
+                and not any(
+                    r.startswith(("HC_SELLER=", "HC_ALLOW_LIVE=")) for r in env
+                ),
+                "请核对席位配置",
+            )
+            m.need(flags == expected, "旧工作区的镜像、状态或数据卷不匹配")
+        elif name == "ops" and src_version != "0.2.0" and len(flags) == 3:
+            m.need(
+                flags == [*expected, m.PROJECT + "_ops"],
+                "运营容器的镜像、状态或数据卷不匹配",
+            )
+        else:
+            m.need(flags == expected, "旧工作区的镜像、状态或数据卷不匹配")
+
+
+def preflight_020():
+    watch_finished()
+    m.need(
+        not Path(".env").exists() and not m.LIVE.exists() and not m.LIVE.is_symlink(),
+        "只支持 0.2.0 模拟席位，实单环境须单独安排升级",
+    )
+    check_base_files()
     m.need(Path(".hc/version").read_text().strip() == "0.2.0", "只支持从 0.2.0 升级")
     m.need(
         hashlib.sha256(Path("compose.vps.yml").read_bytes()).hexdigest() in OLD_CONFIGS,
@@ -97,34 +327,102 @@ def preflight():
         old_id and old_id == Path(".hc/image").read_text().strip(),
         "旧版镜像不一致，无法保证回退",
     )
-    for name in m.ALL:
-        flags = m.command(
-            "docker",
-            "inspect",
-            "-f",
-            '{{.Image}} {{.State.Health.Status}} {{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}',
-            m.PROJECT + "-" + name + "-1",
-            capture=True,
-        )
-        expected = [old_id, "healthy"]
-        if name in m.STORES:
-            expected.append(m.PROJECT + "_store" + name[-1])
-            env = Path(".hc", name.upper() + ".env").read_text().splitlines()
-            m.need(
-                "HC_SLOT=" + name.upper() in env
-                and not any(
-                    r.startswith(("HC_SELLER=", "HC_ALLOW_LIVE=")) for r in env
-                ),
-                "请核对席位配置",
-            )
-        m.need(flags.split() == expected, "旧工作区的镜像、状态或数据卷不匹配")
+    verify_running_containers(old_id, "0.2.0")
     return mark
 
 
-def stage_archive(archive, stage):
+def inspect_fleet_orders(live_slots: set[str]) -> dict[str, dict]:
+    fleet = {}
+    for slot in m.STORES:
+        raw = m.dc(
+            "exec",
+            "-T",
+            slot,
+            "python",
+            "-I",
+            "-c",
+            SEAT_INSPECT_CODE,
+            capture=True,
+        )
+        info = json.loads(raw)
+        m.need(
+            info.get("slot") == slot.upper()
+            and bool(info.get("live")) == (slot in live_slots),
+            f"{slot.upper()} 容器实单状态与 .hc/live.json 不一致",
+        )
+        fleet[slot] = info
+    return fleet
+
+
+def summarize_pending(fleet: dict[str, dict]) -> tuple[list[str], list[str], list[str]]:
+    inflight = []
+    uncertain = []
+    armed = []
+    for slot, info in fleet.items():
+        for mode, db in (info.get("databases") or {}).items():
+            if db.get("sending", 0) or db.get("im_ack", 0):
+                inflight.append(f"{slot.upper()}({mode})")
+            if db.get("review", 0) or db.get("im_only", 0):
+                uncertain.append(f"{slot.upper()}({mode})")
+            if mode == "web" and db.get("since", 0) > 0:
+                armed.append(slot.upper())
+    return inflight, uncertain, armed
+
+
+def preflight_modern(src_version: str):
+    m.need(not Path(".env").exists(), "存在非预期 .env 文件，停止升级")
+    check_base_files()
+    compose_hash = hashlib.sha256(Path("compose.vps.yml").read_bytes()).hexdigest()
+    m.need(
+        compose_hash in MODERN_CONFIGS,
+        "compose.vps.yml 已被手动修改，停止以保留自定义配置",
+    )
+    mark = m.original()
+    live_slots = validate_live_overlay(mark)
+    m.capacity(832)
+    old_tag = old_image_for(src_version)
+    old_id = m.command(
+        "docker", "image", "inspect", "-f", "{{.Id}}", old_tag, capture=True
+    )
+    m.need(
+        old_id and old_id == Path(".hc/image").read_text().strip(),
+        "当前运行镜像与 .hc/image 记录不一致，无法保证受控回退",
+    )
+    verify_running_containers(old_id, src_version)
+    fleet = inspect_fleet_orders(live_slots)
+    inflight, uncertain, armed = summarize_pending(fleet)
+    m.need(
+        not uncertain,
+        "存在发送结果待核对订单（review / im_only）："
+        + "、".join(uncertain)
+        + "。请先人工核对平台订单后再升级",
+    )
+    return mark, old_id, live_slots, fleet, inflight, armed
+
+
+def preflight():
+    ver_file = Path(".hc/version")
+    if (
+        not ver_file.is_symlink()
+        and ver_file.is_file()
+        and ver_file.read_text().strip() == "0.2.0"
+    ):
+        return "0.2.0", preflight_020(), None, set(), {}, [], []
+    check_base_files()
+    src_version = ver_file.read_text().strip()
+    m.need(
+        src_version in ("0.2.1", "0.2.2"),
+        f"不支持从版本 {src_version or '未知'} 原地升级",
+    )
+    mark, old_id, live_slots, fleet, inflight, armed = preflight_modern(src_version)
+    return src_version, mark, old_id, live_slots, fleet, inflight, armed
+
+
+def stage_archive(archive, stage) -> str:
     with zipfile.ZipFile(archive) as z:
+        raw_sums = z.read("SHA256SUMS")
         checks = {
-            line[66:]: line[:64] for line in z.read("SHA256SUMS").decode().splitlines()
+            line[66:]: line[:64] for line in raw_sums.decode().splitlines()
         }
         m.need(
             set(z.namelist()) == set(checks) | {"SHA256SUMS"}
@@ -147,6 +445,7 @@ def stage_archive(archive, stage):
     )
     for path in [stage / "tests", *(stage / "tests").rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
+    return hashlib.sha256(raw_sums).hexdigest()
 
 
 def up():
@@ -165,69 +464,267 @@ def up():
     )
 
 
-def switch(stage, mark):
-    # Exchange only program files and the two image markers. Preserve .hc secrets,
-    # the original Compose project, all five named volumes and the tunnel.
-    backup = Path(tempfile.mkdtemp(prefix="harvey-before-021-", dir=m.ROOT.parent))
+def set_fleet_maintenance(enabled: bool):
+    action = "maintenance" if enabled else "end_maintenance"
+    for slot in m.STORES:
+        m.dc(
+            "exec",
+            "-T",
+            slot,
+            "python",
+            "-I",
+            "-c",
+            SEAT_MAINTENANCE_CODE,
+            action,
+            capture=True,
+        )
+
+
+def enter_maintenance_and_drain(src_version: str, live_slots: set[str]):
+    """Freeze customer mutations, disarm live seats, and wait for in-flight writes."""
+    if src_version != "0.2.1":
+        set_fleet_maintenance(True)
+    m.dc("stop", "portal")
+    deadline = time.monotonic() + DRAIN_SECONDS
+    while True:
+        fleet = inspect_fleet_orders(live_slots)
+        inflight, uncertain, _ = summarize_pending(fleet)
+        if uncertain:
+            raise RuntimeError(
+                "排空期间出现待人工核对订单（review / im_only）："
+                + "、".join(uncertain)
+                + "，已中止升级"
+            )
+        if not inflight:
+            return fleet
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "等待在途订单完成超时：" + "、".join(inflight) + "，已中止升级"
+            )
+        time.sleep(1)
+
+
+def backup_and_verify_seats() -> dict[str, dict]:
+    watermarks = {}
+    for slot in m.STORES:
+        raw = m.dc(
+            "run",
+            "--no-deps",
+            "--rm",
+            slot,
+            "python",
+            "-I",
+            "-c",
+            OFFLINE_BACKUP_CODE,
+            capture=True,
+            timeout=240,
+        )
+        watermarks[slot] = json.loads(raw)
+    return watermarks
+
+
+def verify_post_upgrade(live_slots: set[str]):
+    fleet = inspect_fleet_orders(live_slots)
+    _, _, armed = summarize_pending(fleet)
+    m.need(not armed, "升级后实单席位必须默认保持停发状态")
+    for slot, info in fleet.items():
+        m.need(not info.get("maintenance"), f"{slot.upper()} 维护模式未正常解除")
+        for mode, db in (info.get("databases") or {}).items():
+            m.need(
+                db.get("user_version") == 202,
+                f"{slot.upper()}({mode}) 数据库 user_version 未升级至 202",
+            )
+
+
+def switch(stage, mark, *, modern=False, src_version="0.2.0", old_id="", live_slots=frozenset()):
+    # Exchange only program files and metadata markers. Preserve .hc/*.env,
+    # .hc/live.json, the original Compose project, all named volumes and the tunnel.
+    backup = Path(tempfile.mkdtemp(prefix="harvey-before-022-", dir=m.ROOT.parent))
     (backup / ".hc").mkdir(mode=0o700)
-    entries = [p.name for p in stage.iterdir() if p.name != ".hc"] + [
+    markers = [
         ".hc/version",
+        ".hc/build",
+        ".hc/manifest",
         ".hc/image",
         ".hc/original-project",
+    ]
+    entries = [p.name for p in stage.iterdir() if p.name != ".hc"] + markers
+    # Also track top-level program files present in ROOT that might be removed in stage.
+    existing_top = [
+        p.name
+        for p in m.ROOT.iterdir()
+        if p.name != ".hc" and p.name not in entries and not p.is_symlink()
     ]
     touched = []
     started = False
     print("旧版程序保留在", backup, flush=True)
     try:
+        for name in existing_top:
+            src = m.ROOT / name
+            os.replace(src, backup / name)
+            touched.append((name, True, False))
         for name in entries:
             src = m.ROOT / name
             m.need(not src.is_symlink(), "安装文件异常")
             had_old = src.exists()
             if had_old:
                 os.replace(src, backup / name)
-            touched.append((name, had_old))
+            touched.append((name, had_old, True))
             os.replace(stage / name, src)
         m.check_image()
         m.dc("config", "-q")
         m.ensure_original(mark)
         started = True
         up()
+        if modern:
+            set_fleet_maintenance(False)
+            verify_post_upgrade(set(live_slots))
         m.status()
         m.ensure_original(mark)
     except BaseException:
         print("升级未完成，正在恢复旧版程序和镜像。请保留回退目录", flush=True)
-        for name, had_old in reversed(touched):
+        if modern and started:
+            try:
+                m.dc("stop", timeout=180)
+            except BaseException:
+                pass
+        for name, had_old, from_stage in reversed(touched):
             src = m.ROOT / name
-            if src.exists():
+            if from_stage and src.exists():
                 os.replace(src, stage / name)
             if had_old:
                 os.replace(backup / name, src)
-        if started:
+        if modern and old_id and old_image_for(src_version) == m.IMAGE:
+            m.command("docker", "tag", old_id, m.IMAGE)
+        if started or modern:
             up()
+            if modern and src_version != "0.2.1":
+                try:
+                    set_fleet_maintenance(False)
+                except BaseException:
+                    pass
         m.ensure_original(mark)
-        print("已回退，运行 sh cloud.sh status 复核旧版", flush=True)
+        print("已回退并保持实单停发，运行 sh cloud.sh status 复核旧版", flush=True)
         raise
 
 
 def upgrade(archive, apply):
-    mark = preflight()
-    if not apply:
-        m.ensure_original(mark)
-        print("0.2.1 升级条件检查通过，未执行升级")
+    src_version, mark, old_id, live_slots, fleet, inflight, armed = preflight()
+    if src_version == "0.2.0":
+        if not apply:
+            m.ensure_original(mark)
+            print(f"{VERSION} 升级条件检查通过（来源 0.2.0 模拟环境），未执行升级")
+            return
+        with tempfile.TemporaryDirectory(
+            dir=m.ROOT.parent, prefix="harvey-stage-"
+        ) as tmp:
+            stage = Path(tmp)
+            manifest_sha = stage_archive(archive, stage)
+            m.command("docker", "build", "-t", m.IMAGE, str(stage), timeout=900)
+            image_id = m.command(
+                "docker", "image", "inspect", "-f", "{{.Id}}", m.IMAGE, capture=True
+            )
+            m.need(image_id, "新镜像无法核实")
+            (stage / ".hc").mkdir(mode=0o700)
+            (stage / ".hc/version").write_text(f"{VERSION}\n")
+            (stage / ".hc/build").write_text(f"{BUILD}\n")
+            (stage / ".hc/manifest").write_text(f"{manifest_sha}\n")
+            (stage / ".hc/image").write_text(image_id)
+            (stage / ".hc/original-project").write_text(mark[0] + "\n")
+            m.ensure_original(mark)
+            watch_finished()
+            switch(stage, mark)
+        print(f"{VERSION}（{BUILD}）升级完成。请重新登录并核对席位和客户入口。原 72 小时报告保留。")
         return
+
+    mock_slots = sorted(s.upper() for s in m.STORES if s not in live_slots)
+    live_names = sorted(s.upper() for s in live_slots)
+    print(
+        f"已识别来源版本 {src_version} · 模拟席位 {','.join(mock_slots) or '无'} · "
+        f"实单席位 {','.join(live_names) or '无'} · 当前开启发货 {','.join(armed) or '无'}",
+        flush=True,
+    )
+    if not apply:
+        m.need(
+            not inflight,
+            "当前存在在途订单（sending / im_ack）："
+            + "、".join(inflight)
+            + "。请等待发送完成后重新检查",
+        )
+        m.ensure_original(mark)
+        print(f"{VERSION}（{BUILD}）升级条件检查通过，未执行升级")
+        return
+
     with tempfile.TemporaryDirectory(dir=m.ROOT.parent, prefix="harvey-stage-") as tmp:
         stage = Path(tmp)
-        stage_archive(archive, stage)
-        m.command("docker", "build", "-t", m.IMAGE, str(stage), timeout=900)
-        image_id = m.command(
-            "docker", "image", "inspect", "-f", "{{.Id}}", m.IMAGE, capture=True
-        )
-        m.need(image_id, "新镜像无法核实")
+        manifest_sha = stage_archive(archive, stage)
+        same_tag = old_image_for(src_version) == m.IMAGE
+        if same_tag:
+            m.command("docker", "tag", old_id, ROLLBACK_TAG)
+        try:
+            m.command("docker", "build", "-t", m.IMAGE, str(stage), timeout=900)
+            image_id = m.command(
+                "docker", "image", "inspect", "-f", "{{.Id}}", m.IMAGE, capture=True
+            )
+            m.need(image_id, "新镜像无法核实")
+        except BaseException:
+            if same_tag:
+                m.command("docker", "tag", old_id, m.IMAGE)
+            raise
+
+        # Phase 1: Enter maintenance mode, freeze ingress, disarm live seats, and drain in-flight jobs.
+        try:
+            enter_maintenance_and_drain(src_version, live_slots)
+        except BaseException:
+            if same_tag:
+                m.command("docker", "tag", old_id, m.IMAGE)
+            try:
+                m.dc("start", "portal")
+                if src_version != "0.2.1":
+                    set_fleet_maintenance(False)
+            except BaseException:
+                pass
+            m.ensure_original(mark)
+            raise
+
+        # Phase 2: Stop old Cloud services and create + verify encrypted snapshots for every initialized DB.
+        m.dc("stop", timeout=180)
+        if same_tag:
+            # Run pre-upgrade backup using the exact pre-upgrade image before switching.
+            m.command("docker", "tag", old_id, m.IMAGE)
+        try:
+            watermarks = backup_and_verify_seats()
+        except BaseException as exc:
+            print("升级前加密备份或校验未通过，正在恢复旧版服务并保持实单停发", flush=True)
+            up()
+            if src_version != "0.2.1":
+                try:
+                    set_fleet_maintenance(False)
+                except BaseException:
+                    pass
+            m.ensure_original(mark)
+            raise RuntimeError("升级前自动加密备份或完整性校验失败，已恢复旧版服务并保持停发") from exc
+        if same_tag:
+            m.command("docker", "tag", image_id, m.IMAGE)
+
+        snap_count = sum(len(v) for v in watermarks.values())
+        print(f"已完成并验证 {snap_count} 份升级前加密数据库备份", flush=True)
+
         (stage / ".hc").mkdir(mode=0o700)
-        (stage / ".hc/version").write_text("0.2.1\n")
+        (stage / ".hc/version").write_text(f"{VERSION}\n")
+        (stage / ".hc/build").write_text(f"{BUILD}\n")
+        (stage / ".hc/manifest").write_text(f"{manifest_sha}\n")
         (stage / ".hc/image").write_text(image_id)
-        (stage / ".hc/original-project").write_text(mark[0] + "\n")
+        (stage / ".hc/original-project").write_text((mark[0] if mark else "-") + "\n")
         m.ensure_original(mark)
-        watch_finished()
-        switch(stage, mark)
-    print("0.2.1 升级完成。请重新登录并核对席位和客户入口。原 72 小时报告保留。")
+        switch(
+            stage,
+            mark,
+            modern=True,
+            src_version=src_version,
+            old_id=old_id,
+            live_slots=frozenset(live_slots),
+        )
+    print(
+        f"{VERSION}（{BUILD}）升级完成。所有实单席位保持停发状态，请登录核对席位、库存与订单后再人工恢复发货。"
+    )

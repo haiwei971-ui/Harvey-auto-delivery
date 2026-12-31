@@ -37,13 +37,40 @@ from .terms import REASONS, cents, terms_error
 from .xianyu_client import Event, MockClient, NotSent, Offline, XianyuClient
 
 
-async def note(s, message):
+DEDUP_WINDOW = 900
+
+
+def classify_cloud_notice(message: str) -> str:
+    if message.startswith("收到付款 ·"):
+        return "local"
+    if message.startswith(("连接已恢复", "预警解除", "自动备份已恢复")):
+        return "恢复"
+    if "库存不足" in message or message.startswith(("资源预警", "自动备份未通过")):
+        return "重要"
+    return "紧急"
+
+
+async def note(s, message, *, cloud=False):
     account = await s.get(Account, 1)
-    s.add(
-        Notice(
-            message=message, status="local" if account.channel == "off" else "pending"
-        )
-    )
+    status = "local" if account.channel == "off" else "pending"
+    if cloud and status == "pending":
+        level = classify_cloud_notice(message)
+        if level == "local":
+            status = "local"
+        elif level != "恢复":
+            cutoff = time.time() - DEDUP_WINDOW
+            recent = await s.scalar(
+                select(Notice.id)
+                .where(
+                    Notice.message == message,
+                    Notice.status.in_(("pending", "sent")),
+                    Notice.created_at >= cutoff,
+                )
+                .limit(1)
+            )
+            if recent is not None:
+                status = "local"
+    s.add(Notice(message=message, status=status))
 
 
 class DeliveryService:
@@ -64,6 +91,7 @@ class DeliveryService:
         self._watcher = None
         self._closing = False
         self._receipt_pending = False
+        self.backup_healthy = True
         self.connection = Connection()
         self.workers = {}
         self.manual_scan = 0
@@ -76,6 +104,9 @@ class DeliveryService:
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         self.logger.addHandler(handler)
+
+    async def note(self, s, message):
+        await note(s, message, cloud=bool(self.store))
 
     async def boot(self):
         if not self.db.config.mock:
@@ -158,7 +189,7 @@ class DeliveryService:
                             account = await s.get(Account, 1)
                             uncertain = await self.db.recover_dispatch(s, account)
                             record(s, "dispatch.recovered")
-                            await note(
+                            await self.note(
                                 s,
                                 "发货任务异常退出，已安排重启。"
                                 + (
@@ -197,7 +228,7 @@ class DeliveryService:
             for name in sorted(current ^ m.active):
                 active = name in current
                 record(s, "resource." + name + (".warn" if active else ".ok"))
-                await note(
+                await self.note(
                     s,
                     ("资源预警 · " if active else "预警解除 · ") + monitor.LABELS[name],
                 )
@@ -208,6 +239,20 @@ class DeliveryService:
             await asyncio.to_thread(backup_store.create, self.db, "auto")
         except BlockingIOError:
             return
+        except Exception as exc:
+            was_healthy = self.backup_healthy
+            self.backup_healthy = False
+            self.logger.error("auto backup failed: %s", type(exc).__name__)
+            if was_healthy:
+                async with self.db.write() as s:
+                    record(s, "backup.failed")
+                    await self.note(s, "自动备份未通过，请检查磁盘空间与快照状态")
+            return
+        if not self.backup_healthy:
+            self.backup_healthy = True
+            async with self.db.write() as s:
+                record(s, "backup.recovered")
+                await self.note(s, "自动备份已恢复正常")
 
     async def stop(self):
         self._closing = True
@@ -279,7 +324,7 @@ class DeliveryService:
                 await self.web.toggle(False)
         async with self.db.write() as s:
             if await self.connection.failed(s, needs_im=needs_im):
-                await note(s, "网络中断 · 任务暂停，将自动复查登录和订单")
+                await self.note(s, "网络中断 · 任务暂停，将自动复查登录和订单")
                 self.logger.warning("transport interrupted")
 
     async def read_error(self, exc, fallback):
@@ -302,7 +347,7 @@ class DeliveryService:
             await self.connection.reset(s, manual=not self.db.config.mock)
             if changed:
                 self.logger.warning("paused")
-                await note(s, "任务暂停 · " + reason)
+                await self.note(s, "任务暂停 · " + reason)
 
     async def probe(self, refresh=False, cookie=None, blocked=None, retry_ticket=None):
         if self.web and refresh and cookie == "":
@@ -375,7 +420,7 @@ class DeliveryService:
             if refresh:
                 async with self.db.write() as s:
                     if await self.connection.reset(s):
-                        await note(
+                        await self.note(
                             s,
                             "连接已恢复 · "
                             + (
@@ -402,7 +447,8 @@ class DeliveryService:
             if not self.web or (enabled is not False and not self.online):
                 return False
             if enabled and (
-                not self.dispatch_ready() or (self.store and not self.store.active())
+                not self.dispatch_ready()
+                or (self.store and (not self.store.active() or self.store.in_maintenance()))
             ):
                 return False
             if enabled:
@@ -438,7 +484,7 @@ class DeliveryService:
                 else "上一次同步时间缺失、过久或时钟异常"
             )
             record(s, "sync." + coverage)
-            await note(s, reason + " · 已转只读，请核对积压订单后再开启")
+            await self.note(s, reason + " · 已转只读，请核对积压订单后再开启")
 
     async def sync_orders(self):
         """One snapshot, one atomic local commit for orders and poll progress."""
@@ -555,7 +601,7 @@ class DeliveryService:
                     .limit(1)
                 ):
                     record(s, "conflict", order=key, item=old.item_id)
-                    await note(
+                    await self.note(
                         s, "重复事件的商品、数量、金额或买家不一致，已拦截，请核对"
                     )
                 return "conflict"
@@ -575,7 +621,7 @@ class DeliveryService:
                     if not deferred:
                         s.add(RecoveryBlock(kind="sku_review", value=key))
                         record(s, "sku.review", order=key, item=evt.item_id)
-                        await note(
+                        await self.note(
                             s,
                             f"商品 {evt.item_id} / {evt.sku_id} 无规则，请人工核对，新增规则不会自动补发",
                         )
@@ -593,7 +639,7 @@ class DeliveryService:
                 if deferred:
                     state = "held"
                     record(s, "sku.review", order=key, item=evt.item_id)
-                    await note(
+                    await self.note(
                         s,
                         f"商品 {evt.item_id} / {evt.sku_id} 首次收单时没有对应规则，请人工核实",
                     )
@@ -603,9 +649,9 @@ class DeliveryService:
             else:
                 state, mode, body = ("held" if deferred else "unmapped"), "unmapped", ""
             if problem:
-                await note(s, f"新付款 · 商品 {evt.item_id} {REASONS[problem]}，请核对")
+                await self.note(s, f"新付款 · 商品 {evt.item_id} {REASONS[problem]}，请核对")
             elif not deferred:
-                await note(s, f"收到付款 · 商品 {evt.item_id} × {evt.quantity}")
+                await self.note(s, f"收到付款 · 商品 {evt.item_id} × {evt.quantity}")
         else:
             rules = (
                 await s.scalars(
@@ -714,7 +760,7 @@ class DeliveryService:
             if await s.get(ServiceCase, job.order_id):
                 job.status = "held"
                 record(s, "preflight.failed", order=job.order_id, item=job.item_id)
-                await note(s, "此单存在售后记录，已暂停发货，请人工核实")
+                await self.note(s, "此单存在售后记录，已暂停发货，请人工核实")
                 return
             if self.web:
                 if (
@@ -730,7 +776,7 @@ class DeliveryService:
                 if not self.rule_matches(self.db, product, job):
                     job.status = "held"
                     record(s, "rule.changed", order=job.order_id, item=job.item_id)
-                    await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
+                    await self.note(s, f"商品 {job.item_id} 规则已变更，停止发货")
                     return
             if (
                 not self.web
@@ -746,7 +792,7 @@ class DeliveryService:
                 if not self.rule_matches(self.db, rule, job):
                     job.status = "held"
                     record(s, "rule.changed", order=job.order_id, item=job.item_id)
-                    await note(s, f"商品 {job.item_id} 规则已变更，停止发货")
+                    await self.note(s, f"商品 {job.item_id} 规则已变更，停止发货")
                     return
             body = (
                 self.db.open(job.body)
@@ -768,7 +814,7 @@ class DeliveryService:
                         for i, c in enumerate(bound, 1)
                     ):
                         job.status = "held"
-                        await note(s, f"商品 {job.item_id} 原卡密绑定不完整，停止发货")
+                        await self.note(s, f"商品 {job.item_id} 原卡密绑定不完整，停止发货")
                         return
                 else:
                     bound = list(
@@ -787,7 +833,7 @@ class DeliveryService:
                     rule = await s.get(ProductRule, (job.item_id, job.sku_id))
                     if len(bound) < job.quantity:
                         job.status = "empty"
-                        await note(
+                        await self.note(
                             s,
                             f"商品 {job.item_id} 需 {job.quantity} 张，库存不足，未扣卡",
                         )
@@ -799,7 +845,7 @@ class DeliveryService:
                 if len(payload) > 4000:
                     job.status = "held"
                     record(s, "terms.length", order=job.order_id, item=job.item_id)
-                    await note(s, f"商品 {job.item_id} 交付内容过长，已停止")
+                    await self.note(s, f"商品 {job.item_id} 交付内容过长，已停止")
                     return
                 body = payload
                 if bound[0].status == "unused":
@@ -823,7 +869,7 @@ class DeliveryService:
                     if left < rule.threshold and not rule.low:
                         rule.low = True
                         label = job.item_id + (" / " + job.sku_id if job.sku_id else "")
-                        await note(
+                        await self.note(
                             s,
                             f"库存不足 · 商品 {label} 剩 {left} 张，阈值 {rule.threshold}",
                         )
@@ -864,7 +910,7 @@ class DeliveryService:
                 if row.status in {"queued", "empty"}:
                     row.status = "held"
                     record(s, "order.mismatch", order=row.order_id, item=row.item_id)
-                    await note(s, f"商品 {job.item_id} 订单复核不通过，未分配卡密")
+                    await self.note(s, f"商品 {job.item_id} 订单复核不通过，未分配卡密")
             return
         except Exception as exc:
             await self.read_error(exc, "发货前读取订单失败，已停止取码")
@@ -877,7 +923,7 @@ class DeliveryService:
             if row and row.status in {"queued", "empty"}:
                 row.status = "held"
                 record(s, reason, order=row.order_id, item=row.item_id)
-                await note(s, f"商品 {row.item_id} 规则、会话或订单核验未通过，未发货")
+                await self.note(s, f"商品 {row.item_id} 规则、会话或订单核验未通过，未发货")
 
     async def recover_receipt(self):
         # Both locks are held. No send can still be running. Only repair local
@@ -895,7 +941,10 @@ class DeliveryService:
             if self._receipt_pending:
                 await self.recover_receipt()
                 return
-            if not self.online or (self.store and not self.store.active()):
+            if (
+                not self.online
+                or (self.store and (not self.store.active() or self.store.in_maintenance()))
+            ):
                 return
             if not self.web:
                 claimed = await self.claim()
@@ -917,7 +966,7 @@ class DeliveryService:
                             label = job.item_id + (
                                 " / " + job.sku_id if job.sku_id else ""
                             )
-                            await note(
+                            await self.note(
                                 s,
                                 f"商品 {label} 需 {job.quantity} 张，库存不足，补货后自动继续",
                             )
@@ -1047,14 +1096,14 @@ class DeliveryService:
                     if state == "sent":
                         current.finished_at = time.time()
                     elif state == "im_only":
-                        await note(
+                        await self.note(
                             s,
                             f"商品 {job.item_id} 私信已受理，平台发货待核对，禁止重发",
                         )
                     elif state == "queued":
                         current.due = time.time() + 2**job.attempts
                     else:
-                        await note(
+                        await self.note(
                             s, f"发送待核对 · 商品 {job.item_id}，已停止自动重发"
                         )
                 self.logger.info(
@@ -1086,8 +1135,14 @@ class DeliveryService:
                 self.db.open(a.endpoint),
                 self.db.open(a.chat_id),
             )
-        marker = "【模拟】" if self.db.config.mock else "【Harvey】"
-        ok = await notify(channel, endpoint, chat_id, marker + n.message)
+        if self.store:
+            level = classify_cloud_notice(n.message)
+            tag = "恢复" if level == "恢复" else "重要" if level == "重要" else "紧急"
+            marker = f"【Harvey {self.store.slot} · {tag}】"
+            ok = await notify(channel, endpoint, chat_id, marker + n.message, cloud=True)
+        else:
+            marker = "【模拟】" if self.db.config.mock else "【Harvey】"
+            ok = await notify(channel, endpoint, chat_id, marker + n.message)
         async with self.db.write() as s:
             current = await s.get(Notice, n.id)
             if current.status != "pending":

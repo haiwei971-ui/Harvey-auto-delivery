@@ -1,6 +1,6 @@
 name: harveycloud020
 x-common: &safe
-  image: harveycloud-beta:0.2.1
+  image: harveycloud-beta:0.2.2
   read_only: true
   restart: unless-stopped
   cap_drop: [ALL]
@@ -37,6 +37,9 @@ services:
     command: ["uvicorn","app.edge:operations","--factory","--host","0.0.0.0","--port","8000","--no-access-log","--no-proxy-headers","--limit-concurrency","12"]
     ports: ["127.0.0.1:18722:8000"]
     env_file: [.hc/ops.env]
+    environment:
+      HC_OPS_ROOT: /data
+    volumes: [ops:/data]
     networks: [private,seat1,seat2,seat3,seat4,seat5]
   hc01:
     <<: *seller
@@ -65,6 +68,7 @@ services:
     networks: [seat5]
 
 volumes:
+  ops: {}
   store1: {}
   store2: {}
   store3: {}

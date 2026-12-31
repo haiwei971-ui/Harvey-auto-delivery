@@ -20,7 +20,7 @@ from sqlalchemy.orm import defer
 
 from . import acceptance, aftercare, analytics, backup_store
 from .config import Config
-from . import VERSION
+from . import BUILD, VERSION
 from .database import (
     Account,
     AutoReplyRule,
@@ -244,7 +244,7 @@ def create_app(config=None, client=None, workers=True, store=None):
             raise HTTPException(503, "后台任务延迟或停止")
         async with app.state.service.db.session() as s:
             await s.execute(select(1))
-        return {"ok": True, "version": VERSION}
+        return {"ok": True, "version": VERSION, "build": BUILD}
 
     def auth(request: Request):
         if not hasattr(request.state, "master"):
@@ -362,6 +362,7 @@ def create_app(config=None, client=None, workers=True, store=None):
                     .where(OrderCheck.attention.is_(True))
                 ),
                 "mock": svc.db.config.mock,
+                "maintenance": bool(store and store.in_maintenance()),
                 "web": svc.web.summary if svc.web else None,
                 "online": svc.online and svc.dispatch_ready(),
                 "reason": svc.reason
@@ -1004,7 +1005,7 @@ def create_app(config=None, client=None, workers=True, store=None):
                 left = await stock(s, card.item_id, card.sku_id)
                 if rule and left < rule.threshold and not rule.low:
                     rule.low = True
-                    await note(s, f"库存不足 · 商品 {card.item_id} 剩 {left} 张")
+                    await svc.note(s, f"库存不足 · 商品 {card.item_id} 剩 {left} 张")
             result = {
                 "card_id": card.id,
                 "duplicate": bool(previous),
@@ -1129,9 +1130,15 @@ def create_app(config=None, client=None, workers=True, store=None):
         return {"ok": True}
 
     @api.put("/settings")
-    async def settings(data: Settings, svc=service_dep):
+    async def settings(data: Settings, request: Request, svc=service_dep):
         if store and data.channel != "off":
-            raise HTTPException(403, "内测仅支持站内通知")
+            if svc.db.config.mock:
+                raise HTTPException(
+                    403, "模拟工作区未开放外网推送，接入实单后可配置 Bark 或企业微信告警"
+                )
+            if data.channel not in ("bark", "wecom"):
+                raise HTTPException(403, "Cloud 实单工作区仅支持 Bark 与企业微信异常通知")
+            require_master(request)
         if data.delay_min > data.delay_max:
             raise HTTPException(422, "最小延时不能大于最大延时")
         async with svc.notification_lock, svc.db.write() as s:
@@ -1145,10 +1152,16 @@ def create_app(config=None, client=None, workers=True, store=None):
                     endpoint = endpoint or svc.db.open(a.endpoint)
                     chat = chat or svc.db.open(a.chat_id)
                 try:
-                    target(data.channel, endpoint, chat, "test")
+                    target(
+                        data.channel,
+                        endpoint,
+                        chat,
+                        "test",
+                        cloud=bool(store),
+                    )
                 except (ValueError, UnicodeError):
                     raise HTTPException(
-                        422, "通知地址或凭据格式无效，请填写完整信息"
+                        422, "通知地址或凭据格式无效，请填写受审的 Bark 或企业微信 HTTPS 地址"
                     ) from None
             e, c = svc.db.seal(endpoint), svc.db.seal(chat)
             if (data.channel, endpoint, chat) != (
@@ -1179,11 +1192,13 @@ def create_app(config=None, client=None, workers=True, store=None):
             a = await s.get(Account, 1)
         if a.channel == "off":
             raise HTTPException(409, "请先保存通知渠道")
+        prefix = f"Harvey {store.slot}" if store else "Harvey"
         if not await notify(
             a.channel,
             svc.db.open(a.endpoint),
             svc.db.open(a.chat_id),
-            "Harvey · 通知测试",
+            f"{prefix} · 异常通知通道测试成功（仅推送脱敏摘要）",
+            cloud=bool(store),
         ):
             raise HTTPException(502, "通知未确认，请核对渠道和网络")
         return {"ok": True}

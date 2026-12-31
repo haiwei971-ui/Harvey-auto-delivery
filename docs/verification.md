@@ -1,4 +1,4 @@
-# Cloud 0.2.1 内测验证
+# Cloud 0.2.2 内测验证
 
 GitHub Actions 的每个任务都从主分支或拉取请求的干净检出目录构建 Cloud ZIP。工作流对照仓库内的清单核验包内每个文件，从解压目录安装依赖并执行检查。测试使用临时数据和本机回环网络，不需要闲鱼账号或服务器凭据。实际结果以对应提交的 Actions 记录为准。
 
@@ -19,7 +19,7 @@ GitHub Actions 的每个任务都从主分支或拉取请求的干净检出目�
 set -euo pipefail
 python3.12 -I cloud/build.py
 tmp=$(mktemp -d)
-unzip -q Harvey-Cloud-0.2.1-beta.2.zip -d "$tmp/cloud"
+unzip -q Harvey-Cloud-0.2.2-beta.1.zip -d "$tmp/cloud"
 cmp cloud/SHA256SUMS "$tmp/cloud/SHA256SUMS"
 cd "$tmp/cloud"
 sha256sum --strict -c SHA256SUMS

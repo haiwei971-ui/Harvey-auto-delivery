@@ -85,6 +85,7 @@ small {
   color: var(--green);
 }
 input,
+select,
 button,
 pre {
   font: inherit;
@@ -94,11 +95,17 @@ pre {
   background: white;
   padding: 9px 14px;
 }
-input {
+input,
+select {
   width: 100%;
   display: block;
   margin: 6px 0 18px;
   padding: 12px;
+}
+.monGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 16px;
 }
 label,
 button {
@@ -252,6 +259,9 @@ pre {
   padding: 15px;
 }
 @media (max-width: 870px) {
+  .monGrid {
+    grid-template-columns: 1fr;
+  }
   .row {
     grid-template-columns: 1fr 1fr;
   }

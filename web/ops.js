@@ -21,6 +21,8 @@ const tasks = {
   resume: "恢复",
   renew: "续期 30 天",
   activate: "激活工作区",
+  maintenance: "进入维护模式",
+  end_maintenance: "结束维护模式",
 };
 const fmt = (t) =>
   t
@@ -83,8 +85,32 @@ function showAction(d, a) {
 }
 async function load() {
   const request = ++revision;
-  const rows = await api("stores");
+  const [rows, mon] = await Promise.all([
+    api("stores"),
+    api("monitor").catch(() => null),
+  ]);
   if (request !== revision) return;
+  if (mon && !document.activeElement?.closest?.("#monitorForm")) {
+    $("monChannel").value = mon.channel || "off";
+    $("monInterval").value = mon.heartbeat_interval || 60;
+    $("monTest").hidden = !mon.configured && !mon.heartbeat_configured;
+    $("monClearHb").hidden = !mon.heartbeat_configured;
+    const parts = [
+      mon.configured ? "告警：" + mon.channel.toUpperCase() : "告警未启用",
+      mon.heartbeat_configured
+        ? "外部心跳" +
+          (mon.heartbeat_last_ok ? "最近确认 " + fmt(mon.heartbeat_last_ok) : "已配置")
+        : "外部心跳未配置",
+    ];
+    $("monSummary").textContent = parts.join(" · ");
+    $("monSummary").className =
+      "badge " +
+      (mon.active_alerts?.length
+        ? "warn"
+        : mon.configured || mon.heartbeat_configured
+          ? "ok"
+          : "");
+  }
   const count = (fn) => rows.filter(fn).length;
   $("allocated").textContent =
     count(
@@ -115,8 +141,13 @@ async function load() {
     b.append(
       node(
         "div",
-        status[d.status],
-        "badge " + (attention(d) ? "warn" : d.status === "active" ? "ok" : ""),
+        d.maintenance ? "维护升级中" : status[d.status],
+        "badge " +
+          (d.maintenance || attention(d)
+            ? "warn"
+            : d.status === "active"
+              ? "ok"
+              : ""),
       ),
     );
     if (d.mode)
@@ -125,13 +156,15 @@ async function load() {
           "span",
           !d.healthy
             ? "服务异常"
-            : d.mode === "mock"
-              ? "模拟环境"
-              : d.automatic
-                ? "实单发货中"
-                : d.online
-                  ? "只读监听"
-                  : "等待连接",
+            : !d.backup_healthy && d.backup_healthy !== undefined
+              ? "自动备份异常"
+              : d.mode === "mock"
+                ? "模拟环境"
+                : d.automatic
+                  ? "实单发货中"
+                  : d.online
+                    ? "只读监听"
+                    : "等待连接",
         ),
       );
     c.append(node("span", "到期时间"), node("time", fmt(d.until)));
@@ -154,7 +187,7 @@ async function load() {
     row.append(a, b, c, actions);
     $("stores").append(row);
     for (const [t, event] of d.events || [])
-      logs.push([t, d.slot, tasks[event]]);
+      logs.push([t, d.slot, tasks[event] || event]);
   }
   $("events").replaceChildren(
     ...logs
@@ -189,6 +222,53 @@ $("out").onclick = async () => {
   }
 };
 $("reload").onclick = () => load().catch(error);
+$("monitorForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("monSave").disabled = true;
+  try {
+    await api("monitor", "PUT", {
+      channel: $("monChannel").value,
+      endpoint: $("monEndpoint").value.trim(),
+      heartbeat_url: $("monHeartbeat").value.trim(),
+      heartbeat_interval: Number($("monInterval").value),
+    });
+    $("monEndpoint").value = "";
+    $("monHeartbeat").value = "";
+    await load();
+  } catch (err) {
+    error(err);
+  } finally {
+    $("monSave").disabled = false;
+  }
+};
+$("monClearHb").onclick = async () => {
+  $("monClearHb").disabled = true;
+  try {
+    await api("monitor", "PUT", {
+      channel: $("monChannel").value,
+      endpoint: "",
+      heartbeat_url: "",
+      clear_heartbeat: true,
+      heartbeat_interval: Number($("monInterval").value) || 60,
+    });
+    await load();
+  } catch (err) {
+    error(err);
+  } finally {
+    $("monClearHb").disabled = false;
+  }
+};
+$("monTest").onclick = async () => {
+  $("monTest").disabled = true;
+  try {
+    await api("monitor/test", "POST", {});
+    await load();
+  } catch (err) {
+    error(err);
+  } finally {
+    $("monTest").disabled = false;
+  }
+};
 $("cancel").onclick = () => $("dialog").close();
 $("action").onsubmit = async (e) => {
   e.preventDefault();
@@ -203,7 +283,7 @@ $("action").onsubmit = async (e) => {
     $("dialog").close();
     if (res.invitation) {
       $("code").textContent = [
-        "Harvey Cloud · 0.2.1",
+        "Harvey Cloud · 0.2.2",
         "工作区 " + current.slot,
         "邀请码 " + res.invitation,
         "邀请码截止（北京时间）" + fmt(res.store.deadline),

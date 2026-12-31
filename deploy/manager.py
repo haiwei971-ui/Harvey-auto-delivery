@@ -2,6 +2,7 @@
 
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,9 @@ from .generate import generate
 from .original import discover
 
 ROOT = Path("/opt/harvey-cloud-020")
-IMAGE = "harveycloud-beta:0.2.1"
+VERSION = "0.2.2"
+BUILD = "0.2.2-beta.1"
+IMAGE = f"harveycloud-beta:{VERSION}"
 PROJECT = "harveycloud020"
 DOMAIN = os.environ.get("HC_DOMAIN", "").strip().lower()
 
@@ -43,9 +46,9 @@ STORES = tuple(f"hc0{i}" for i in range(1, 6))
 ALL = (*STORES, "portal", "ops")
 LIVE = Path(".hc/live.json")
 NEED = 1632  # 1120 for seven containers plus 512 for the host and delivery service
-HELP = """Harvey Cloud 0.2.1 · VPS 内测
-  upgrade-check     从原始 ZIP 只读核对 0.2.0 模拟版和 72 小时报告
-  upgrade           观察通过后升级 0.2.0 模拟席位，保留原数据卷
+HELP = """Harvey Cloud 0.2.2 · VPS 实单安全与运维增强版
+  upgrade-check     从原始 ZIP 只读核对 0.2.0/0.2.1 环境、实单席位与在途订单
+  upgrade           维护模式下排空在途订单、自动加密备份并原地升级，实单保持停发
   check             只读检查原服务、系统余量与端口
   install           首次安装 5 个模拟工作区，只绑定本机端口
   status            查看健康状态、资源用量与原服务状态
@@ -57,7 +60,9 @@ HELP = """Harvey Cloud 0.2.1 · VPS 内测
   verify-https      校验域名、证书和客户入口
   stop-https        停止此包创建的 HTTPS 入口
   connect HC01      单独批准指定客户进入实单只读准备阶段
-  recover HC01 ...  仅在席位停用且已备份时离线恢复，见运维手册"""
+  recover HC01 ...  仅在席位停用且已备份时离线恢复，见运维手册
+  export-bundle DIR 导出密钥分离的异机加密备份包与独立密钥包，并自动演练校验
+  verify-bundle ... 在隔离临时环境中演练解密校验异机备份包与独立密钥包"""
 
 
 def need(ok, message):
@@ -107,7 +112,7 @@ def health(port, expected=None, suffix=""):
         + suffix
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    opener.addheaders = [("User-Agent", "HarveyCloud-HealthCheck/0.2.1")]
+    opener.addheaders = [("User-Agent", f"HarveyCloud-HealthCheck/{VERSION}")]
     try:
         with opener.open(url, timeout=6) as r:
             data = json.loads(r.read(2048))
@@ -117,7 +122,7 @@ def health(port, expected=None, suffix=""):
             )
             if expected:
                 need(
-                    data.get("service") == expected and data.get("version") == "0.2.1",
+                    data.get("service") == expected and data.get("version") == VERSION,
                     "目标服务不匹配",
                 )
     except Exception as e:
@@ -189,7 +194,7 @@ def capacity(threshold=NEED):
 
 
 def check():
-    print("Harvey Cloud 0.2.1 · 单机只读预检", flush=True)
+    print(f"Harvey Cloud {VERSION} · 单机只读预检", flush=True)
     need(sys.version_info >= (3, 10), "需使用 Python 3.10 或更高版本")
     version = command(
         "docker", "version", "--format", "{{.Server.Version}}", capture=True
@@ -255,6 +260,7 @@ def check():
 
 
 def extract(archive):
+    manifest_sha = ""
     with zipfile.ZipFile(archive) as z:
         for name in z.namelist():
             path = Path(name)
@@ -265,6 +271,8 @@ def extract(archive):
                 "包内路径不合规",
             )
         need(z.testzip() is None, "文件不完整")
+        if "SHA256SUMS" in z.namelist():
+            manifest_sha = hashlib.sha256(z.read("SHA256SUMS")).hexdigest()
         ROOT.mkdir(mode=0o700)
         z.extractall(ROOT)
     os.chdir(ROOT)
@@ -272,7 +280,10 @@ def extract(archive):
         path.chmod(0o755 if path.is_dir() else 0o644)
     Path("tests").chmod(0o755)
     generate(".hc")
-    (ROOT / ".hc/version").write_text("0.2.1\n")
+    (ROOT / ".hc/version").write_text(f"{VERSION}\n")
+    (ROOT / ".hc/build").write_text(f"{BUILD}\n")
+    if manifest_sha:
+        (ROOT / ".hc/manifest").write_text(f"{manifest_sha}\n")
 
 
 def build():
@@ -509,7 +520,7 @@ def verify_tls():
             ).open(
                 urllib.request.Request(
                     "https://" + DOMAIN + path,
-                    headers={"User-Agent": "HarveyCloud-HealthCheck/0.2.1"},
+                    headers={"User-Agent": f"HarveyCloud-HealthCheck/{VERSION}"},
                 ),
                 timeout=8,
             )
@@ -635,15 +646,27 @@ def main():
 
             need(
                 archive.is_file() and zipfile.is_zipfile(archive) and not args,
-                "请从原始 0.2.1 ZIP 运行",
+                f"请从原始 {VERSION} ZIP 运行",
             )
             upgrade(archive, action == "upgrade")
             return
+        if action == "verify-bundle":
+            from .offhost import verify_bundle
+
+            need(len(args) == 2, "用法: sh cloud.sh verify-bundle <数据备份包.zip> <独立密钥包.hck>")
+            verify_bundle(args[0], args[1])
+            return
         need(
             not Path(".env").exists()
-            and Path(".hc/version").read_text().strip() == "0.2.1",
+            and Path(".hc/version").read_text().strip() == VERSION,
             "目录或版本不匹配",
         )
+        if action == "export-bundle":
+            from .offhost import export_bundle
+
+            need(len(args) == 1, "用法: sh cloud.sh export-bundle <异机导出暂存目录>")
+            export_bundle(args[0])
+            return
         slot = args[0].lower() if args else ""
         if action == "status":
             dc("ps")

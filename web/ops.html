@@ -12,7 +12,7 @@
     <header>
       <div>
         <b><span class="harveyGlyph" aria-hidden="true"></span>Harvey Cloud</b>
-        <span>内测版 &nbsp; 0.2.1</span><button id="out" hidden>退出</button>
+        <span>内测版 &nbsp; 0.2.2</span><button id="out" hidden>退出</button>
       </div>
     </header>
     <main>
@@ -53,6 +53,56 @@
             每位客户独享一个工作区。首次邀请开通 30 天，邀请码最长有效 24 小时，且不晚于席位到期时间。时间按北京时区显示。
           </p>
           <div id="stores"></div>
+        </div>
+        <div class="panel">
+          <div class="line">
+            <h2>告警与外部心跳</h2>
+            <span id="monSummary" class="badge"></span>
+          </div>
+          <p>
+            店铺业务告警由各实单客户独立配置；此处仅配置运营管理告警（席位异常、备份失败、72 小时到期）与整机独立心跳（Healthchecks.io 或 Uptime Kuma）。整机心跳与单店异常分离，避免单店故障误报整机宕机。
+          </p>
+          <form id="monitorForm">
+            <div class="monGrid">
+              <label
+                >运营手机告警<select id="monChannel">
+                  <option value="off">关闭（默认）</option>
+                  <option value="bark">Bark（api.day.app）</option>
+                  <option value="wecom">企业微信机器人</option>
+                </select></label
+              >
+              <label
+                >告警地址（留空保留已存凭据）<input
+                  id="monEndpoint"
+                  type="password"
+                  maxlength="512"
+                  autocomplete="off"
+                  placeholder="https://api.day.app/... 或企业微信 Webhook"
+              /></label>
+              <label
+                >外部独立心跳 URL（留空保留原值）<input
+                  id="monHeartbeat"
+                  type="password"
+                  maxlength="512"
+                  autocomplete="off"
+                  placeholder="https://hc-ping.com/... 或 .../api/push/..."
+              /></label>
+              <label
+                >心跳间隔（秒，60–3600）<input
+                  id="monInterval"
+                  type="number"
+                  min="60"
+                  max="3600"
+                  value="60"
+                  required
+              /></label>
+            </div>
+            <div class="buttons">
+              <button type="button" id="monClearHb" hidden>清除外部心跳</button>
+              <button type="button" id="monTest" hidden>测试告警与心跳</button>
+              <button class="green" id="monSave">保存监控设置</button>
+            </div>
+          </form>
         </div>
         <div class="panel">
           <h2>近期操作</h2>

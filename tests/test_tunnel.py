@@ -148,12 +148,12 @@ class Tests(unittest.TestCase):
             if self.expose and "/operator" in address:
                 return 200, b"bad"
             if self.wrongservice:
-                return 200, b'{"ok":true,"service":"ops","version":"0.2.1"}'
+                return 200, b'{"ok":true,"service":"ops","version":"0.2.2"}'
             r = self.ct.get(address[len(c.URL) :])
             return r.status_code, r.content[:4096]
         if ":18721/" in address:
             return 200, self.ct.get("/healthz").content
-        return 200, json.dumps(dict(ok=True, service="ops", version="0.2.1")).encode()
+        return 200, json.dumps(dict(ok=True, service="ops", version="0.2.2")).encode()
 
     def test_no_default_public_host(self):
         from deploy import manager
@@ -249,8 +249,11 @@ class Tests(unittest.TestCase):
             c.verify()
 
     def test_stop_restart(self):
+        self.assertTrue(c.IMAGE.startswith("cloudflare/cloudflared:20"))
+        self.assertNotIn(":latest", c.IMAGE)
         c.start()
         with (
+            patch.object(c.sys, "platform", "linux"),
             patch.object(c.shutil, "which", return_value=True),
             patch.object(c.sys, "argv", ["tunnel", "stop"]),
         ):

@@ -15,6 +15,12 @@ from .security import Access, SESSION_TTL
 
 SLOTS = tuple(f"HC0{i}" for i in range(1, 6))
 DAY = 86400
+MAX_AUDIT_BYTES = 256 * 1024
+MAINTENANCE_HEADERS = {"X-Harvey-Maintenance": "1"}
+MAINTENANCE_DETAIL = "系统正在维护升级，已暂停变更操作，仅保留紧急停发"
+
+
+EXPIRY_SOON = 3 * DAY
 
 
 def digest(value):
@@ -22,7 +28,7 @@ def digest(value):
 
 
 def derive(password, salt):
-    # One derivation at a time per store. 32 MiB per call.
+    # One derivation at a time per lock bucket. 32 MiB per call.
     return hashlib.scrypt(
         password.encode(),
         salt=bytes.fromhex(salt),
@@ -34,8 +40,17 @@ def derive(password, salt):
     ).hex()
 
 
-def fail(code, why):
-    raise HTTPException(code, why)
+def fail(code, why, headers=None):
+    raise HTTPException(code, why, headers=headers)
+
+
+def valid_password(password):
+    return (
+        isinstance(password, str)
+        and 12 <= len(password) <= 128
+        and password.isprintable()
+        and password == password.strip()
+    )
 
 
 async def body(request):
@@ -64,6 +79,7 @@ class Store(Access):
         self.slot = slot
         self.seller = seller
         self.path = Path(root) / "membership.json"
+        self.audit_path = Path(root) / "seat_audit.jsonl"
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.info = (
             json.loads(self.path.read_text())
@@ -73,6 +89,7 @@ class Store(Access):
                 "label": "",
                 "until": 0,
                 "paused": True,
+                "maintenance": False,
                 "password": "",
                 "salt": "",
                 "invitation": "",
@@ -82,19 +99,77 @@ class Store(Access):
         )
         if self.info["slot"] != slot:
             raise ValueError("客户卷对应错误")
+        self.info.setdefault("maintenance", False)
         # Older builds could issue an invitation past the end of membership.
         # Clamp before renewing too, so a later renewal cannot revive it.
         self.info["deadline"] = min(self.info["deadline"], self.info["until"])
         self.proofs = {}
         self.lock = asyncio.Lock()
-        self.attempts = []
+        self.confirm_lock = asyncio.Lock()
+        self.login_attempts = []
+        self.confirm_attempts = {}
+        self._throttle_audit_at = {}
         self.worker = None
+
+    @property
+    def attempts(self):
+        return self.login_attempts
+
+    @attempts.setter
+    def attempts(self, value):
+        self.login_attempts = list(value)
 
     def active(self):
         d = self.info
         return bool(d["password"] and not d["paused"] and time.time() < d["until"])
 
-    def save(self, action, **changes):
+    def in_maintenance(self):
+        return bool(self.info.get("maintenance"))
+
+    def audit(self, event, *, throttle_key=None, **meta):
+        now = int(time.time())
+        if throttle_key is not None:
+            mono = time.monotonic()
+            if self._throttle_audit_at.get(throttle_key, -60.0) > mono - 60:
+                return
+            self._throttle_audit_at[throttle_key] = mono
+            if len(self._throttle_audit_at) > 128:
+                cutoff = mono - 60
+                self._throttle_audit_at = {
+                    k: v for k, v in self._throttle_audit_at.items() if v > cutoff
+                }
+        entry = {
+            "at": now,
+            "slot": self.slot,
+            "mode": "web" if self.seller else "mock",
+            "event": event,
+            "until": int(self.info.get("until", 0)),
+        }
+        for key, val in meta.items():
+            if key in {"prev_until", "deadline", "paused", "maintenance"}:
+                entry[key] = val
+        line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        if self.audit_path.is_symlink():
+            raise ValueError("审计日志路径异常")
+        if self.audit_path.exists() and self.audit_path.stat().st_size + len(line) > MAX_AUDIT_BYTES:
+            rotated = self.audit_path.with_name(self.audit_path.name + ".1")
+            if rotated.is_symlink():
+                raise ValueError("审计轮转路径异常")
+            os.replace(self.audit_path, rotated)
+        fd = os.open(
+            self.audit_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "ab") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def save(self, action, *, revoke_sessions=True, audit_meta=None, **changes):
         events = [*self.info["events"], [int(time.time()), action]][-40:]
         updated = dict(self.info, **changes, events=events)
         temp = self.path.with_suffix(".new")
@@ -106,8 +181,11 @@ class Store(Access):
             os.fsync(f.fileno())
         os.replace(temp, self.path)
         self.info = updated
-        self.sessions.clear()
+        if revoke_sessions:
+            self.sessions.clear()
+            self.confirm_attempts.clear()
         self.proofs.clear()
+        self.audit(action, **(audit_meta or {}))
 
     def overview(self):
         d = self.info
@@ -129,15 +207,19 @@ class Store(Access):
         return dict(
             slot=self.slot,
             paused=d["paused"],
+            maintenance=bool(d.get("maintenance")),
             label=d["label"],
             status=status,
             until=d["until"],
-            near_expiry=d["until"] <= time.time() + DAY,
+            near_expiry=bool(d["label"] and d["until"] <= time.time() + DAY),
+            expiring_soon=bool(d["label"] and 0 < d["until"] - time.time() <= EXPIRY_SOON),
             events=d["events"][-5:],
             deadline=d["deadline"],
             mode="web" if self.seller else "mock",
             online=bool(self.active() and ready and svc.online),
             healthy=bool(ready and all(w["healthy"] for w in svc.worker_status())),
+            backup_healthy=bool(not svc or svc.backup_healthy),
+            resource_warnings=list(svc.monitor.view()["warnings"]) if svc else [],
             automatic=bool(self.active() and ready and svc.web and svc.web.since),
         )
 
@@ -147,6 +229,25 @@ class Store(Access):
         async with self.lock:
             now = int(time.time())
             d = self.info
+            if action in ("maintenance", "end_maintenance"):
+                entering = action == "maintenance"
+                if entering:
+                    await self.disarm()
+                if bool(d.get("maintenance")) != entering:
+                    self.save(
+                        action,
+                        revoke_sessions=not entering,
+                        audit_meta={"maintenance": entering},
+                        maintenance=entering,
+                    )
+                else:
+                    self.proofs.clear()
+                    if not entering:
+                        self.sessions.clear()
+                        self.confirm_attempts.clear()
+                return {"store": self.overview(), "invitation": None}
+            if d.get("maintenance"):
+                fail(409, "当前席位处于维护模式，请先结束维护")
             if action == "invite":
                 label = data.get("label", "")
                 if d["label"]:
@@ -158,13 +259,15 @@ class Store(Access):
                 ):
                     fail(422, "请填写 1 到 30 个字的客户备注")
                 code = secrets.token_urlsafe(24)
+                deadline = now + DAY
                 self.save(
                     action,
+                    audit_meta={"deadline": deadline},
                     label=label.strip(),
                     until=now + 30 * DAY,
                     paused=False,
                     invitation=digest(code),
-                    deadline=now + DAY,
+                    deadline=deadline,
                 )
             elif not d["label"]:
                 fail(409, "请先邀请客户")
@@ -174,12 +277,14 @@ class Store(Access):
                 if d["paused"]:
                     fail(409, "席位已暂停，请先恢复再重发邀请")
                 code = secrets.token_urlsafe(24)
+                deadline = min(now + DAY, d["until"])
                 self.save(
                     action,
+                    audit_meta={"deadline": deadline},
                     password="",
                     salt="",
                     invitation=digest(code),
-                    deadline=min(now + DAY, d["until"]),
+                    deadline=deadline,
                 )
             elif action == "renew":
                 # The displayed expiry is a persistent, strictly increasing revision.
@@ -192,13 +297,22 @@ class Store(Access):
                     )
                 if d["until"] <= now:
                     await self.disarm()
-                self.save(action, until=max(d["until"], int(time.time())) + 30 * DAY)
+                prev_until = d["until"]
+                self.save(
+                    action,
+                    audit_meta={"prev_until": prev_until},
+                    until=max(d["until"], int(time.time())) + 30 * DAY,
+                )
             elif action in ("pause", "resume"):
                 if action == "resume" and d["until"] <= now:
                     fail(409, "请先续期")
                 if action == "resume":
                     await self.disarm()
-                self.save(action, paused=action == "pause")
+                self.save(
+                    action,
+                    audit_meta={"paused": action == "pause"},
+                    paused=action == "pause",
+                )
             else:
                 fail(422, "未知操作")
             if action in ("pause", "reset"):
@@ -233,30 +347,86 @@ class Store(Access):
             fail(403, "确认已失效，请重新验证")
         identity["master"] = True
 
-    async def login(self, data, authorization=None):
+    async def confirm(self, data, authorization):
+        # Verify active authenticated session BEFORE touching any lock or rate-limit bucket,
+        # so anonymous traffic can never starve or lock out an authenticated seller's confirmation.
+        identity = self.authenticate(authorization or "", None)
         password = data.get("password")
         invite = data.get("invitation", "")
-        if (
-            not isinstance(password, str)
-            or not 12 <= len(password) <= 128
-            or not password.isprintable()
-            or password != password.strip()
-            or not isinstance(invite, str)
-        ):
+        if not valid_password(password) or not isinstance(invite, str):
             fail(422, "密码须为 12 至 128 个字符，首尾不能含空格")
+        if self.in_maintenance():
+            fail(503, MAINTENANCE_DETAIL, MAINTENANCE_HEADERS)
+        if invite:
+            fail(401, "账号、密码或邀请码无效")
+        try:
+            async with asyncio.timeout(5):
+                async with self.confirm_lock:
+                    if self.in_maintenance():
+                        fail(503, MAINTENANCE_DETAIL, MAINTENANCE_HEADERS)
+                    if not self.active() or self.sessions.get(identity["session"], 0) <= time.monotonic():
+                        fail(401, "请重新登录")
+                    now = time.time()
+                    self.confirm_attempts = {
+                        sess: [t for t in times if t > now - 60]
+                        for sess, times in self.confirm_attempts.items()
+                        if sess in self.sessions
+                    }
+                    bucket = self.confirm_attempts.get(identity["session"], [])
+                    if len(bucket) >= 8:
+                        self.audit(
+                            "confirm_throttled",
+                            throttle_key=("confirm", identity["session"]),
+                        )
+                        fail(429, "二次确认尝试过于频繁，请稍后再试")
+                    d = self.info
+                    if not d["password"] or not hmac.compare_digest(
+                        await asyncio.to_thread(derive, password, d["salt"]),
+                        d["password"],
+                    ):
+                        bucket.append(now)
+                        self.confirm_attempts[identity["session"]] = bucket
+                        fail(401, "账号、密码或邀请码无效")
+                    if not self.active():
+                        fail(403, "席位不可用")
+                    self.confirm_attempts.pop(identity["session"], None)
+                    proof = secrets.token_urlsafe(32)
+                    self.proofs = {
+                        k: v
+                        for k, v in self.proofs.items()
+                        if v[1] > time.monotonic() and v[0] != identity["session"]
+                    }
+                    self.proofs[digest(proof)] = (
+                        identity["session"],
+                        time.monotonic() + 30,
+                    )
+                    return {"proof": proof}
+        except TimeoutError:
+            fail(429, "确认请求正在处理，请稍后再试")
+
+    async def login(self, data, authorization=None):
+        if authorization is not None:
+            return await self.confirm(data, authorization)
+        password = data.get("password")
+        invite = data.get("invitation", "")
+        if not valid_password(password) or not isinstance(invite, str):
+            fail(422, "密码须为 12 至 128 个字符，首尾不能含空格")
+        if self.in_maintenance():
+            fail(503, MAINTENANCE_DETAIL, MAINTENANCE_HEADERS)
         if self.lock.locked():
             fail(429, "有操作正在处理，请稍后再试")
         async with self.lock:
+            if self.in_maintenance():
+                fail(503, MAINTENANCE_DETAIL, MAINTENANCE_HEADERS)
             now = time.time()
-            self.attempts = [t for t in self.attempts if t > now - 60]
-            if len(self.attempts) >= 10:
+            self.login_attempts = [t for t in self.login_attempts if t > now - 60]
+            if len(self.login_attempts) >= 10:
+                self.audit("login_throttled", throttle_key="login")
                 fail(429, "尝试过于频繁，请稍后再试")
-            self.attempts.append(now)
+            self.login_attempts.append(now)
             d = self.info
             if d["paused"] or d["until"] <= now:
                 fail(403, "席位未开通、暂停或已到期")
-            if authorization is not None:
-                identity = self.authenticate(authorization, None)
             error = "账号、密码或邀请码无效"
             if not d["password"]:
                 if (
@@ -278,19 +448,7 @@ class Store(Access):
                 fail(401, error)
             if not self.active():
                 fail(403, "席位不可用")
-            self.attempts.clear()
-            if authorization is not None:
-                proof = secrets.token_urlsafe(32)
-                self.proofs = {
-                    k: v
-                    for k, v in self.proofs.items()
-                    if v[1] > time.monotonic() and v[0] != identity["session"]
-                }
-                self.proofs[digest(proof)] = (
-                    identity["session"],
-                    time.monotonic() + 30,
-                )
-                return {"proof": proof}
+            self.login_attempts.clear()
             return {
                 "token": self.issue(),
                 "expires_in": SESSION_TTL,
@@ -306,7 +464,7 @@ class Store(Access):
 
         @app.post("/cloud/confirm")
         async def confirm(request: Request):
-            return await self.login(
+            return await self.confirm(
                 await body(request), request.headers.get("authorization", "")
             )
 

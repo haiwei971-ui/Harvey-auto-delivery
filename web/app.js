@@ -1603,18 +1603,34 @@ form("reply", async () => {
   toast("规则已保存");
 });
 function channel() {
+  const sel = field("prefs", "channel");
+  for (const opt of sel.options) {
+    if (opt.value !== "off") opt.disabled = Boolean(workspace && state?.mock);
+  }
+  if (workspace && state?.mock && sel.value !== "off") sel.value = "off";
   const c = value("prefs", "channel");
   show("endpointLine", c !== "off");
   show("chatLine", c === "telegram");
+  show(
+    "test",
+    Boolean(
+      state?.settings?.configured &&
+        state?.settings?.channel !== "off" &&
+        c === state.settings.channel &&
+        !dirtyPrefs,
+    ),
+  );
   text(
     "channelHint",
-    {
-      off: "仅保留本地通知。保存后清除原渠道凭据。",
-      telegram: "请输入 Bot Token 和 Chat ID。",
-      bark: "填写含设备 Key 的 HTTPS 地址。",
-      wecom: "填写企业微信机器人的完整 Webhook 地址。",
-      webhook: "公网 HTTPS 443，接收 JSON 文本字段 text。",
-    }[c],
+    workspace && state?.mock
+      ? "模拟工作区仅保留站内通知；开通实单席位后可配置 Bark 或企业微信脱敏异常告警。"
+      : {
+          off: "仅保留本地通知。保存后清除原渠道凭据。",
+          telegram: "请输入 Bot Token 和 Chat ID。",
+          bark: "填写 https://api.day.app/<设备Key>，仅推送脱敏异常与恢复摘要。",
+          wecom: "填写企业微信机器人的完整 Webhook 地址（qyapi.weixin.qq.com）。",
+          webhook: "公网 HTTPS 443，接收 JSON 文本字段 text。",
+        }[c],
   );
 }
 bind("imTest", async () => {
@@ -1762,9 +1778,18 @@ $("prefs").addEventListener("input", () => {
   dirtyPrefs = true;
 });
 form("prefs", async () => {
-  await api("settings", "PUT", data("prefs"));
+  const payload = data("prefs");
+  const auth =
+    workspace && payload.channel !== "off"
+      ? await verifyAdmin(
+          "确认启用或更新外部异常告警？仅向受审地址发送脱敏异常与恢复摘要，绝不发送卡密或 Cookie。",
+        )
+      : token;
+  if (!auth) return;
+  await api("settings", "PUT", payload, false, auth);
   dirtyPrefs = false;
   await refresh(true);
+  settings();
   toast("设置已保存");
 });
 bind("test", async () => {

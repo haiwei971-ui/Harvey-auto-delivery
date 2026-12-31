@@ -7,7 +7,7 @@
       content="width=device-width,initial-scale=1,viewport-fit=cover"
     />
     <link rel="icon" type="image/png" sizes="96x96" href="/web/harvey-h-v1.png" />
-    <title>Harvey Cloud · 店铺工作台 v0.2.1</title>
+    <title>Harvey Cloud · 店铺工作台 v0.2.2</title>
     <link rel="stylesheet" href="/web/styles.css" />
     <link rel="stylesheet" href="/web/cloud.css?brand=f92c5692" />
     <script src="/web/app.js" defer></script>
@@ -63,7 +63,7 @@
           <img src="/web/harvey-f92c5692.webp" width="1254" height="1254"
                alt="Harvey · AI Code Verification" fetchpriority="high" />
         </div>
-        <div class="cloudTag">CLOUD &nbsp; / &nbsp; 0.2.1 内测版</div>
+        <div class="cloudTag">CLOUD &nbsp; / &nbsp; 0.2.2 内测版</div>
         <h1 id="welcome">登录工作区</h1>
         <p id="accessHint">请输入运营人员分配的编号和你的密码。</p>
         <label
@@ -688,7 +688,9 @@
               <h2 class="mt-7">通知渠道</h2>
               <label
                 >推送方式<select name="channel">
-                  <option value="off">仅本地记录</option>
+                  <option value="off">仅本地记录（默认关闭）</option>
+                  <option value="bark">Bark（苹果设备异常推送）</option>
+                  <option value="wecom">企业微信机器人</option>
                 </select></label
               >
               <label id="endpointLine"

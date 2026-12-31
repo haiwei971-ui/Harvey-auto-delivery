@@ -41,6 +41,10 @@ def isolate(conn, prior):
     conn.execute("UPDATE cards SET quarantine=1 WHERE status='unused' AND quarantine=0")
     if prior:
         conn.execute("ATTACH DATABASE ? AS pre", (str(prior),))
+        if conn.execute(
+            "SELECT 1 FROM pre.jobs WHERE status IN ('sending','im_ack') LIMIT 1"
+        ).fetchone():
+            raise ValueError("当前数据库存在发送中或待回执订单，禁止覆盖恢复旧快照")
         target = None
         for prefix in ("main", "pre"):
             if not conn.execute(

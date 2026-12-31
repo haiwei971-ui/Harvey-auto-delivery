@@ -98,6 +98,18 @@ class ApiGuard:
             return await deny(exc.status_code, exc.detail, exc.headers)
         scope.setdefault("state", {}).update(identity)
         if scope["method"] in {"POST", "PUT", "PATCH", "DELETE"}:
+            if getattr(access, "in_maintenance", lambda: False)() and (
+                scope["method"],
+                scope["path"],
+            ) not in {
+                ("POST", "/api/account/automatic/false"),
+                ("DELETE", "/api/session"),
+            }:
+                return await deny(
+                    503,
+                    "系统正在维护升级，已暂停变更操作，仅保留紧急停发",
+                    {"X-Harvey-Maintenance": "1"},
+                )
             limit = (
                 4 * 1024 * 1024
                 if scope["path"] in {"/api/cards", "/api/cards/preview"}

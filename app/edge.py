@@ -8,12 +8,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from . import VERSION
+from . import BUILD, VERSION
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .cloud_store import SLOTS, body, fail
+from .cloud_store import MAINTENANCE_DETAIL, SLOTS, body, fail
+from .ops_monitor import OpsMonitor
 from .security import Access, SESSION_TTL
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -27,13 +28,17 @@ SAFE = {
 }
 
 
-def panel(private, transport=None, operator=None, keys=None):
+def panel(private, transport=None, operator=None, keys=None, ops_root=None, monitor_loop=None):
     if private:
         operator = operator or os.environ["HC_OPERATOR"]
         keys = keys or {s: os.environ["CONTROL_" + s] for s in SLOTS}
         if len(operator) < 40 or len({operator, *keys.values()}) != 6:
             raise ValueError("请初始化独立的运营密钥")
         access = Access(operator)
+        if ops_root is None:
+            ops_root = os.environ.get("HC_OPS_ROOT", "")
+        if monitor_loop is None:
+            monitor_loop = transport is None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -45,7 +50,15 @@ def panel(private, transport=None, operator=None, keys=None):
             limits=httpx.Limits(max_connections=48),
         ) as c:
             app.state.c = c
-            yield
+            if private:
+                if monitor_loop:
+                    app.state.monitor.start()
+                try:
+                    yield
+                finally:
+                    await app.state.monitor.stop()
+            else:
+                yield
 
     app = FastAPI(
         lifespan=lifespan,
@@ -82,6 +95,7 @@ def panel(private, transport=None, operator=None, keys=None):
         return {
             "ok": True,
             "version": VERSION,
+            "build": BUILD,
             "service": "ops" if private else "portal",
         }
 
@@ -105,7 +119,7 @@ def panel(private, transport=None, operator=None, keys=None):
 
             if not all(await asyncio.gather(*(one(slot) for slot in SLOTS))):
                 fail(503, "工作区状态异常")
-            return {"ok": True, "service": "stores", "version": VERSION}
+            return {"ok": True, "service": "stores", "version": VERSION, "build": BUILD}
 
         def identity(request):
             auth = request.headers.get("authorization", "")
@@ -131,6 +145,11 @@ def panel(private, transport=None, operator=None, keys=None):
                 fail(503, "店铺暂时不可用，请检查容器")
             return dict(slot=slot, status="unreachable", healthy=False)
 
+        async def all_stores():
+            return await asyncio.gather(*(manage(slot) for slot in SLOTS))
+
+        app.state.monitor = OpsMonitor(operator, all_stores, ops_root)
+
         @app.post("/operator/login")
         async def admin(request: Request):
             if not identity(request)["master"]:
@@ -145,14 +164,41 @@ def panel(private, transport=None, operator=None, keys=None):
         @app.get("/operator/stores")
         async def overview(request: Request):
             identity(request)
-            return await asyncio.gather(*(manage(slot) for slot in SLOTS))
+            return await all_stores()
 
         @app.post("/operator/stores/{slot}")
         async def change(slot: str, request: Request):
             identity(request)
             if slot not in SLOTS:
                 fail(404, "仅开放五个席位")
-            return await manage(slot, await body(request))
+            payload = await body(request)
+            result = await manage(slot, payload)
+            app.state.monitor.audit("seat.changed", slot=slot, action=payload.get("action", ""))
+            return result
+
+        @app.get("/operator/monitor")
+        async def monitor_status(request: Request):
+            identity(request)
+            return app.state.monitor.view()
+
+        @app.put("/operator/monitor")
+        async def monitor_update(request: Request):
+            identity(request)
+            try:
+                return await app.state.monitor.configure(await body(request))
+            except ValueError as exc:
+                fail(422, str(exc))
+
+        @app.post("/operator/monitor/test")
+        async def monitor_test(request: Request):
+            identity(request)
+            try:
+                res = await app.state.monitor.test_channels()
+            except LookupError as exc:
+                fail(409, str(exc))
+            if res["notify_ok"] is False or res["heartbeat_ok"] is False:
+                fail(502, "运营告警或外部心跳测试未通过，请核对地址与出站网络")
+            return res
 
         return app
 
@@ -205,8 +251,14 @@ def panel(private, transport=None, operator=None, keys=None):
             fail(503, "店铺暂不可用，请联系运营人员")
         if r.is_redirect or r.status_code >= 500:
             code = 503 if r.is_redirect else r.status_code
+            maint = r.status_code == 503 and r.headers.get("x-harvey-maintenance") == "1"
             await r.aclose()
-            fail(code, "店铺服务异常，请核对工作台状态后再操作")
+            fail(
+                code,
+                MAINTENANCE_DETAIL
+                if maint
+                else "店铺服务异常，请核对工作台状态后再操作",
+            )
 
         async def chunks():
             try:

@@ -16,6 +16,8 @@ MAGIC = b"HarveyDB1"
 NAME = r"(?:auto|manual|upgrade|rollback)-[0-9]{19}-[0-9a-f]{8}\.hdb"
 BLOCK = 1024 * 1024
 KEEP = 7
+SCHEMA_VERSION = 202
+COMPATIBLE_SCHEMA_VERSIONS = frozenset({0, 201, 202})
 
 
 def folder(db):
@@ -70,6 +72,9 @@ def check(conn, db):
         or conn.execute("PRAGMA foreign_key_check").fetchone()
     ):
         raise ValueError("完整性检查失败")
+    schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if schema_version not in COMPATIBLE_SCHEMA_VERSIONS:
+        raise ValueError("数据库结构版本不受支持")
     if (
         db.open(conn.execute("SELECT check_key FROM account WHERE id=1").fetchone()[0])
         != "harvey"

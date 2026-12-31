@@ -89,7 +89,7 @@ class Deployment(unittest.TestCase):
     def test_capacity(self):
         with (
             patch.object(m, "command", return_value=self.tmp),
-            patch.object(m.os, "sched_getaffinity", return_value={1, 2}),
+            patch.object(m.os, "sched_getaffinity", return_value={1, 2}, create=True),
             patch.object(m, "available", return_value=m.NEED - 1),
             patch.object(m.shutil, "disk_usage") as disk,
         ):

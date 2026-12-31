@@ -27,6 +27,9 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from . import backup_store
 from .config import Config
 
+SCHEMA_VERSION = backup_store.SCHEMA_VERSION
+COMPATIBLE_SCHEMA_VERSIONS = backup_store.COMPATIBLE_SCHEMA_VERSIONS
+
 
 class Base(DeclarativeBase):
     pass
@@ -481,6 +484,7 @@ class Database:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            await verify_existing_schema(conn)
             await migrate(conn, self)
             first = not (
                 await conn.exec_driver_sql("PRAGMA table_info(sale_facts)")
@@ -488,6 +492,7 @@ class Database:
             await conn.run_sync(Base.metadata.create_all)
             await install_sales(conn, first)
             await install_history(conn)
+            await finalize_schema(conn)
         async with self.write() as s:
             if not await s.get(SyncState, 1):
                 s.add(SyncState(id=1))
@@ -538,6 +543,60 @@ class Database:
         await self.engine.dispose()
         if hasattr(self, "lock_file"):
             self.lock_file.close()
+
+
+async def verify_existing_schema(conn):
+    """Validate user_version and existing table layout before running any DDL."""
+    version = (await conn.exec_driver_sql("PRAGMA user_version")).scalar() or 0
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"数据库结构版本 {version} 高于当前程序支持版本 {SCHEMA_VERSION}，禁止降级读写"
+        )
+    if version not in COMPATIBLE_SCHEMA_VERSIONS:
+        raise RuntimeError(f"未知数据库结构版本 {version}，停止启动")
+    tables = {
+        r[0]
+        for r in await conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    if not tables:
+        return
+    core = {
+        "account": {"id", "check_key"},
+        "products": {"item_id", "title", "mode", "template"},
+        "cards": {"id", "item_id", "secret", "fingerprint", "status"},
+        "jobs": {"order_id", "item_id", "buyer_id", "mode", "body", "status"},
+        "replies": {"id", "keyword", "match", "answer"},
+        "notices": {"id", "message", "status"},
+    }
+    if not set(core) <= tables:
+        raise RuntimeError("数据库缺少核心业务表，拒绝自动建表覆盖")
+    cols_by_table = {}
+    for name, expected_cols in core.items():
+        cols = {
+            r[1] for r in await conn.exec_driver_sql(f"PRAGMA table_info({name})")
+        }
+        if not expected_cols <= cols:
+            raise RuntimeError(f"业务表 {name} 结构异常，停止迁移")
+        cols_by_table[name] = cols
+    if "sku_id" in cols_by_table["products"] and (
+        "quarantine" not in cols_by_table["cards"]
+        or not {"sku_id", "quantity"} <= cols_by_table["jobs"]
+    ):
+        raise RuntimeError("数据库表结构不完整或与版本不一致")
+
+
+async def finalize_schema(conn):
+    tables = {
+        r[0]
+        for r in await conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if not set(Base.metadata.tables) <= tables:
+        raise RuntimeError("数据库迁移后表结构不完整")
+    await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 async def migrate(conn, db):
