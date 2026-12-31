@@ -135,7 +135,22 @@ async def test():
                 await expect(row.get_by_text("暂停", exact=True)).to_be_visible()
                 seat = seats["HC01"]
                 seat.info["until"] = int(time.time()) + 300
+                # Reproduce the window between clicking refresh and receiving new expiry.
+                pending, release = asyncio.Event(), asyncio.Event()
+
+                async def hold_refresh(route):
+                    pending.set()
+                    await release.wait()
+                    await route.continue_()
+
+                await a.route("**/operator/stores", hold_refresh, times=1)
                 await a.click("#reload")
+                try:
+                    await asyncio.wait_for(pending.wait(), 6)
+                    await expect(row.get_by_text("重发邀请", exact=True)).to_be_disabled()
+                finally:
+                    release.set()
+                await expect(row).to_contain_text("不足一天，建议先续期")
                 await expect(row).to_contain_text("使用中")
                 await row.get_by_text("重发邀请", exact=True).click()
                 await expect(a.locator("#text")).to_contain_text("建议先续期")

@@ -77,6 +77,8 @@ class OpsMonitor:
         self.expiry_notified: dict[str, tuple[int, str]] = {}
         self._last_hb_mono = -3600.0
         self._task = None
+        self._heartbeat_task = None
+        self._announced = {s: set() for s in SLOTS}
         self._load()
 
     def _load(self):
@@ -94,21 +96,21 @@ class OpsMonitor:
         if isinstance(interval, int) and 60 <= interval <= 3600:
             self.heartbeat_interval = interval
 
-    def _persist(self):
+    def _persist(self, channel, endpoint, heartbeat_url, interval):
         if not self.config_path:
             return
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.config_path.is_symlink():
             raise ValueError("运营监控配置路径异常")
         payload = {
-            "channel": self.channel,
-            "endpoint": _seal(self.secret, self.endpoint),
-            "heartbeat_url": _seal(self.secret, self.heartbeat_url),
-            "heartbeat_interval": self.heartbeat_interval,
+            "channel": channel,
+            "endpoint": _seal(self.secret, endpoint),
+            "heartbeat_url": _seal(self.secret, heartbeat_url),
+            "heartbeat_interval": interval,
         }
         tmp = self.config_path.with_suffix(".new")
         with os.fdopen(
-            os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w"
+            os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600), "w"
         ) as f:
             json.dump(payload, f)
             f.flush()
@@ -162,6 +164,9 @@ class OpsMonitor:
             "heartbeat_ok": self.heartbeat_ok,
             "last_scan": self.last_scan,
             "active_alerts": alerts,
+            "pending_alerts": sum(
+                len(self.active_issues[s] ^ self._announced[s]) for s in SLOTS
+            ) if self.channel != "off" else 0,
         }
 
     async def configure(self, payload: dict) -> dict:
@@ -193,13 +198,21 @@ class OpsMonitor:
             else:
                 hb = self.heartbeat_url
 
+            # A disk error must leave the last durable channel in service.
+            self._persist(channel, endpoint, hb, interval)
+            if (channel, endpoint) != (self.channel, self.endpoint):
+                self._announced = {s: set() for s in SLOTS}
+                self.expiry_notified.clear()
+            if self.heartbeat_url != hb:
+                self.heartbeat_last_ok = self.heartbeat_last_try = 0.0
+                self.heartbeat_ok = None
+                self._last_hb_mono = -3600.0
             self.channel = channel
             self.endpoint = endpoint
             self.heartbeat_url = hb
             self.heartbeat_interval = interval
             if not hb:
                 self.heartbeat_ok = None
-            self._persist()
             self.audit(
                 "monitor.saved",
                 channel=self.channel,
@@ -221,54 +234,66 @@ class OpsMonitor:
             )
         if hb:
             hb_ok = await ping_heartbeat(hb)
-            if hb_ok:
-                self.heartbeat_last_ok = time.time()
-                self._last_hb_mono = time.monotonic()
-            self.heartbeat_ok = hb_ok
+            if hb == self.heartbeat_url:
+                if hb_ok:
+                    self.heartbeat_last_ok = time.time()
+                    self._last_hb_mono = time.monotonic()
+                self.heartbeat_ok = hb_ok
         self.audit("monitor.tested", channel=ch, heartbeat=bool(hb))
         return {"notify_ok": notify_ok, "heartbeat_ok": hb_ok, "monitor": self.view()}
 
     async def _send_alert(self, severity: str, text: str):
         if self.channel == "off" or not self.endpoint:
-            return
-        await notify(
-            self.channel,
+            return False
+        channel, endpoint = self.channel, self.endpoint
+        sent = await notify(
+            channel,
             self.endpoint,
             "",
             f"【Harvey 运营 · {severity}】{text}",
             cloud=True,
         )
+        return sent and (channel, endpoint) == (self.channel, self.endpoint)
 
-    async def tick(self):
+    async def _heartbeat(self):
         # 1. External whole-host control-plane liveness heartbeat (independent of single-seat business errors).
         mono = time.monotonic()
         if self.heartbeat_url and mono - self._last_hb_mono >= self.heartbeat_interval:
             self.heartbeat_last_try = time.time()
-            ok = await ping_heartbeat(self.heartbeat_url)
+            url = self.heartbeat_url
+            ok = await ping_heartbeat(url)
+            if self.heartbeat_url != url:
+                return
             self.heartbeat_ok = ok
             if ok:
                 self.heartbeat_last_ok = self.heartbeat_last_try
                 self._last_hb_mono = mono
 
+    async def tick(self):
+        if self._heartbeat_task is None:
+            await self._heartbeat()
         # 2. Per-seat operational & expiry scan.
         rows = await self.fetch_seats()
         now = time.time()
         self.last_scan = now
-        messages: list[tuple[str, str]] = []
 
         for row in rows:
             slot = row.get("slot", "")
             if slot not in SLOTS:
                 continue
-            prev = self.active_issues.setdefault(slot, set())
+            if row.get("maintenance"):
+                continue
+            prev = self._announced[slot]
             current = set()
             unreachable = row.get("status") == "unreachable"
-            if not row.get("maintenance"):
-                if unreachable or not row.get("healthy", False):
-                    current.add("service")
-                if not unreachable and not row.get("backup_healthy", True):
+            if unreachable or not row.get("healthy", False):
+                current.add("service")
+            if unreachable:
+                current.update(self.active_issues[slot] - {"service"})
+            else:
+                if not row.get("backup_healthy", True):
                     current.add("backup")
-                if not unreachable and row.get("resource_warnings"):
+                if row.get("resource_warnings"):
                     current.add("resource")
 
             labels = {
@@ -277,10 +302,14 @@ class OpsMonitor:
                 "resource": ("重要", f"工作区 {slot} 资源使用触发预警，请核查负载与磁盘", f"工作区 {slot} 资源预警已解除"),
             }
             for kind, (sev, warn_msg, ok_msg) in labels.items():
+                if unreachable and kind != "service":
+                    continue
                 if kind in current and kind not in prev:
-                    messages.append((sev, warn_msg))
+                    if await self._send_alert(sev, warn_msg):
+                        prev.add(kind)
                 elif kind not in current and kind in prev:
-                    messages.append(("恢复", ok_msg))
+                    if await self._send_alert("恢复", ok_msg):
+                        prev.discard(kind)
             self.active_issues[slot] = current
 
             status = row.get("status", "")
@@ -294,27 +323,36 @@ class OpsMonitor:
                     else ""
                 )
                 if stage and self.expiry_notified.get(slot) != (until, stage):
-                    self.expiry_notified[slot] = (until, stage)
                     if stage == "expired":
-                        messages.append(("提醒", f"工作区 {slot} 已到期并自动停发"))
+                        msg = f"工作区 {slot} 已到期并自动停发"
                     else:
                         hours = max(1, int((until - now) // 3600))
-                        messages.append(("提醒", f"工作区 {slot} 将在约 {hours} 小时内到期，请确认是否续期"))
+                        msg = f"工作区 {slot} 将在约 {hours} 小时内到期，请确认是否续期"
+                    if await self._send_alert("提醒", msg):
+                        self.expiry_notified[slot] = (until, stage)
                 elif not stage and self.expiry_notified.get(slot, (0, ""))[0] != until:
                     self.expiry_notified.pop(slot, None)
-
-        for sev, msg in messages:
-            await self._send_alert(sev, msg)
 
     def start(self):
         if self._task is None:
             self._task = asyncio.create_task(self._loop(), name="ops_monitor")
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="ops_heartbeat")
 
     async def stop(self):
         if self._task is not None:
             self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+            self._heartbeat_task.cancel()
+            await asyncio.gather(self._task, self._heartbeat_task, return_exceptions=True)
+            self._task = self._heartbeat_task = None
+
+    async def _heartbeat_loop(self):
+        # A slow alert endpoint must never starve the independent host heartbeat.
+        while True:
+            try:
+                await self._heartbeat()
+            except Exception:
+                self.heartbeat_ok = False
+            await asyncio.sleep(5)
 
     async def _loop(self):
         while True:

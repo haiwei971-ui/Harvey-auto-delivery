@@ -4,7 +4,8 @@ let token = "",
   current,
   task,
   timer,
-  revision = 0;
+  revision = 0,
+  monitorDirty = false;
 const status = {
   empty: "尚未分配",
   invited: "等待激活",
@@ -85,27 +86,46 @@ function showAction(d, a) {
 }
 async function load() {
   const request = ++revision;
+  const stores = $("stores");
+  // A refresh must not leave actions attached to the previous expiry or status.
+  stores.setAttribute("aria-busy", "true");
+  for (const button of stores.querySelectorAll("button")) button.disabled = true;
+  try {
+    await loadCurrent(request);
+  } catch (e) {
+    if (request === revision) {
+      $("updated").textContent = "更新失败，请刷新后再操作";
+      throw e;
+    }
+  } finally {
+    if (request === revision) stores.removeAttribute("aria-busy");
+  }
+}
+async function loadCurrent(request) {
   const [rows, mon] = await Promise.all([
     api("stores"),
     api("monitor").catch(() => null),
   ]);
   if (request !== revision) return;
-  if (mon && !document.activeElement?.closest?.("#monitorForm")) {
-    $("monChannel").value = mon.channel || "off";
-    $("monInterval").value = mon.heartbeat_interval || 60;
+  if (mon) {
+    if (!monitorDirty) {
+      $("monChannel").value = mon.channel || "off";
+      $("monInterval").value = mon.heartbeat_interval || 60;
+    }
     $("monTest").hidden = !mon.configured && !mon.heartbeat_configured;
     $("monClearHb").hidden = !mon.heartbeat_configured;
     const parts = [
       mon.configured ? "告警：" + mon.channel.toUpperCase() : "告警未启用",
       mon.heartbeat_configured
         ? "外部心跳" +
-          (mon.heartbeat_last_ok ? "最近确认 " + fmt(mon.heartbeat_last_ok) : "已配置")
+          (mon.heartbeat_ok === false ? "最近一次失败" : mon.heartbeat_last_ok ? "最近确认 " + fmt(mon.heartbeat_last_ok) : "等待确认")
         : "外部心跳未配置",
     ];
+    if (mon.pending_alerts) parts.push("待重试 " + mon.pending_alerts + " 项");
     $("monSummary").textContent = parts.join(" · ");
     $("monSummary").className =
       "badge " +
-      (mon.active_alerts?.length
+      (mon.active_alerts?.length || mon.heartbeat_ok === false || mon.pending_alerts
         ? "warn"
         : mon.configured || mon.heartbeat_configured
           ? "ok"
@@ -122,7 +142,7 @@ async function load() {
   $("active").textContent = count((d) => d.status === "active");
   $("armed").textContent = count((d) => d.automatic);
   const attention = (d) =>
-    !d.healthy ||
+    !d.healthy || d.backup_healthy === false || d.maintenance || d.resource_warnings?.length ||
     ["expired", "stale"].includes(d.status) ||
     (d.status === "active" && !d.online);
   $("issues").textContent = count(attention);
@@ -168,8 +188,10 @@ async function load() {
         ),
       );
     c.append(node("span", "到期时间"), node("time", fmt(d.until)));
+    if (d.near_expiry && d.status !== "expired")
+      c.append(node("span", "不足一天，建议先续期", "badge warn"));
     const keys =
-      d.status === "unreachable"
+      d.maintenance || d.status === "unreachable"
         ? []
         : d.status === "empty"
           ? ["invite"]
@@ -197,6 +219,11 @@ async function load() {
   );
   if (!logs.length)
     $("events").append(node("li", "席位操作记录会显示在这里。"));
+  if (!mon) {
+    $("monSummary").textContent = "监控设置读取失败，请刷新";
+    $("monSummary").className = "badge warn";
+  }
+  $("monSave").disabled = !mon;
   $("updated").textContent = "更新于 " + fmt(Date.now() / 1000);
 }
 $("access").onsubmit = async (e) => {
@@ -222,6 +249,7 @@ $("out").onclick = async () => {
   }
 };
 $("reload").onclick = () => load().catch(error);
+$("monitorForm").oninput = () => { monitorDirty = true; };
 $("monitorForm").onsubmit = async (e) => {
   e.preventDefault();
   $("monSave").disabled = true;
@@ -232,6 +260,7 @@ $("monitorForm").onsubmit = async (e) => {
       heartbeat_url: $("monHeartbeat").value.trim(),
       heartbeat_interval: Number($("monInterval").value),
     });
+    monitorDirty = false;
     $("monEndpoint").value = "";
     $("monHeartbeat").value = "";
     await load();
@@ -242,6 +271,7 @@ $("monitorForm").onsubmit = async (e) => {
   }
 };
 $("monClearHb").onclick = async () => {
+  if (monitorDirty) return error(Error("请先保存或刷新监控设置，再清除外部心跳"));
   $("monClearHb").disabled = true;
   try {
     await api("monitor", "PUT", {
@@ -261,8 +291,10 @@ $("monClearHb").onclick = async () => {
 $("monTest").onclick = async () => {
   $("monTest").disabled = true;
   try {
+    if (monitorDirty) throw Error("请先保存监控设置");
     await api("monitor/test", "POST", {});
     await load();
+    $("monSummary").textContent += " · 已配置的通道测试通过";
   } catch (err) {
     error(err);
   } finally {

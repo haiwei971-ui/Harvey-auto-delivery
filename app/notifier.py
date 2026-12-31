@@ -93,7 +93,8 @@ def target(channel, endpoint, chat_id, message, *, cloud=False):
     url = _parse_https_url(endpoint)
     if channel == "wecom":
         if (
-            url.raw_host.lower() != "qyapi.weixin.qq.com"
+            (cloud and list(url.query) != ["key"])
+            or url.raw_host.lower() != "qyapi.weixin.qq.com"
             or url.path != "/cgi-bin/webhook/send"
             or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", url.query.get("key", ""))
         ) and (
@@ -137,16 +138,15 @@ def heartbeat_target(endpoint: str) -> URL:
     is_hc = host in DEFAULT_HEARTBEAT_HOSTS and bool(
         re.fullmatch(r"/(?:ping/)?[A-Za-z0-9_-]{12,128}/?", url.path)
     )
-    is_kuma = bool(re.fullmatch(r"/api/push/[A-Za-z0-9_-]{6,128}", url.path))
     is_custom = bool(
         custom_host
         and _valid_fqdn(custom_host)
         and host == custom_host
-        and re.fullmatch(r"/[A-Za-z0-9_./-]{4,160}", url.path)
+        and re.fullmatch(r"/api/push/[A-Za-z0-9_-]{6,128}", url.path)
         and ".." not in url.path
     )
-    if not (is_hc or is_kuma or is_custom):
-        raise ValueError("仅支持 Healthchecks.io（hc-ping.com）或 Uptime Kuma（/api/push/...）HTTPS 地址")
+    if not (is_hc or is_custom):
+        raise ValueError("仅支持 Healthchecks.io（hc-ping.com）或已配置 HC_HEARTBEAT_HOST 的 Uptime Kuma（/api/push/...）HTTPS 地址")
     return url
 
 

@@ -3,6 +3,7 @@
 import getpass
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,11 +27,17 @@ def read_passphrase(confirm_repeat=False):
     return line
 
 
-def _run_container(args, secret_stdin="", mounts=(), env_file=None):
+CONTAINER_ENTRY = (
+    "import runpy,sys;sys.path.insert(0,'/srv');"
+    "runpy.run_module('app.offhost_crypto',run_name='__main__')"
+)
+
+
+def _run_container(args, secret_stdin="", mounts=(), env_file=None, user="0:0"):
     cmd = [
         "docker",
         "run",
-        "--rm",
+        "--rm", "-i", "--pull=never",
         "--network",
         "none",
         "--read-only",
@@ -39,7 +46,7 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None):
         "--no-healthcheck",
         "--security-opt=no-new-privileges:true",
         "--user",
-        "0:0",
+        user,
         "--tmpfs",
         "/tmp:size=64m,nosuid,nodev,mode=1777",
     ]
@@ -47,7 +54,7 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None):
         cmd += ["--env-file", str(env_file)]
     for mount in mounts:
         cmd += ["-v", mount]
-    cmd += [m.IMAGE, "python", "-I", "-m", "app.offhost_crypto", *args]
+    cmd += [m.IMAGE, "python", "-I", "-c", CONTAINER_ENTRY, *args]
     proc = subprocess.run(
         cmd,
         input=(secret_stdin + "\n") if secret_stdin else "",
@@ -58,6 +65,26 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None):
     )
     m.need(not proc.returncode, "异机备份或恢复校验未通过，请核对口令、磁盘空间与数据完整性")
     return proc.stdout.strip()
+
+
+def _snapshot_volume(stage, name, args, env_file=None):
+    # Each worker can see only its own volume and a fresh private output directory.
+    m.command("docker", "volume", "inspect", name, capture=True)
+    with tempfile.TemporaryDirectory(dir=stage.parent, prefix="hc-export-") as tmp:
+        os.chown(tmp, 10001, 10001)
+        _run_container(
+            args, env_file=env_file, user="10001:10001",
+            mounts=(f"{name}:/seat" + (":ro" if not env_file else ""), f"{tmp}:/stage"),
+        )
+        for src in sorted(Path(tmp).rglob("*")):
+            out = stage / src.relative_to(tmp)
+            m.need(not src.is_symlink(), "暂存文件路径异常")
+            if src.is_dir():
+                out.mkdir(mode=0o700, exist_ok=True)
+            else:
+                m.need(src.is_file() and not out.exists(), "暂存文件重复或异常")
+                shutil.copyfile(src, out)
+                out.chmod(0o600)
 
 
 def export_bundle(dest_arg: str):
@@ -75,45 +102,11 @@ def export_bundle(dest_arg: str):
         stage = Path(tmp)
         for index, slot in enumerate(m.STORES, 1):
             vol = f"{m.PROJECT}_store{index}"
-            _run_container(
-                ["snapshot-seat", slot.upper(), "/seat", "/stage"],
+            _snapshot_volume(
+                stage, vol, ["snapshot-seat", slot.upper(), "/seat", "/stage"],
                 env_file=m.ROOT / ".hc" / f"{slot.upper()}.env",
-                mounts=(f"{vol}:/seat", f"{stage}:/stage"),
             )
-        ops_vol = m.command(
-            "docker",
-            "volume",
-            "ls",
-            "-q",
-            "--filter",
-            f"name=^{m.PROJECT}_ops$",
-            capture=True,
-        )
-        if ops_vol == f"{m.PROJECT}_ops":
-            subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--read-only",
-                    "--user",
-                    "0:0",
-                    "-v",
-                    f"{m.PROJECT}_ops:/ops:ro",
-                    "-v",
-                    f"{stage}:/stage",
-                    m.IMAGE,
-                    "python",
-                    "-I",
-                    "-c",
-                    "import pathlib,shutil; p=pathlib.Path('/ops/ops_monitor.json'); "
-                    "p.is_file() and not p.is_symlink() and shutil.copy2(p,'/stage/ops_monitor.json')",
-                ],
-                check=True,
-                timeout=30,
-            )
+        _snapshot_volume(stage, f"{m.PROJECT}_ops", ["snapshot-ops", "/seat", "/stage"])
         raw = _run_container(
             ["assemble", "/install", "/stage", "/dest"],
             secret_stdin=passphrase,
@@ -150,6 +143,8 @@ def verify_bundle(bundle_arg: str, keys_arg: str, *, passphrase: str = "", quiet
     try:
         from app.offhost_crypto import verify_offhost_bundle
     except ImportError:
+        m.need(os.geteuid() == 0 and m.ROOT.is_dir() and shutil.which("docker"),
+               "请在离线 Python 环境安装安装包内 requirements.txt 所列依赖")
         m.check_image()
         raw = _run_container(
             ["verify", "/in/bundle.zip", "/in/keys.hck"],
@@ -163,6 +158,8 @@ def verify_bundle(bundle_arg: str, keys_arg: str, *, passphrase: str = "", quiet
     else:
         result = verify_offhost_bundle(bundle, keys, secret)
     if not quiet:
+        if not result.get("authenticated_index"):
+            print("旧版备份缺少认证清单，请另行核实原始 ZIP 的 SHA-256 与预期数据库数量。")
         live = "、".join(result["live_seats"]) if result["live_seats"] else "无"
         print(
             f"异机备份恢复演练通过 · 原版本 {result['installed_version']} · "

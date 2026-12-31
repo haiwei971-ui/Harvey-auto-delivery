@@ -71,7 +71,11 @@ def panel(private, transport=None, operator=None, keys=None, ops_root=None, moni
     @app.middleware("http")
     async def secure(request, call_next):
         try:
-            response = await call_next(request)
+            enc = request.headers.getlist("content-encoding")
+            if enc and (len(enc) != 1 or enc[0].lower() != "identity"):
+                response = JSONResponse({"detail": "不接受压缩请求体"}, 415)
+            else:
+                response = await call_next(request)
         except Exception as exc:
             logging.error("edge %s", type(exc).__name__)
             response = JSONResponse({"detail": "服务暂不可用，请检查席位状态"}, 503)
@@ -113,6 +117,7 @@ def panel(private, transport=None, operator=None, keys=None, ops_root=None, moni
                         res.status_code == 200
                         and data.get("ok") is True
                         and data.get("version") == VERSION
+                        and data.get("build") == BUILD
                     )
                 except (httpx.HTTPError, ValueError, AttributeError):
                     return False

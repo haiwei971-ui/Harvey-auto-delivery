@@ -18,7 +18,7 @@ from .original import discover
 
 ROOT = Path("/opt/harvey-cloud-020")
 VERSION = "0.2.2"
-BUILD = "0.2.2-beta.1"
+BUILD = "0.2.2-beta.3"
 IMAGE = f"harveycloud-beta:{VERSION}"
 PROJECT = "harveycloud020"
 DOMAIN = os.environ.get("HC_DOMAIN", "").strip().lower()
@@ -122,7 +122,8 @@ def health(port, expected=None, suffix=""):
             )
             if expected:
                 need(
-                    data.get("service") == expected and data.get("version") == VERSION,
+                    data.get("service") == expected and data.get("version") == VERSION
+                    and data.get("build") == BUILD,
                     "目标服务不匹配",
                 )
     except Exception as e:
@@ -603,6 +604,17 @@ def main():
         if key.startswith(("COMPOSE_", "DOCKER_", "BUILDX_")):
             del os.environ[key]
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    if action == "verify-bundle":
+        from .offhost import verify_bundle
+
+        need(len(args) == 2, "用法: verify-bundle <数据备份包.zip> <独立密钥包.hck>")
+        try:
+            verify_bundle(*args)
+        except (ValueError, RuntimeError, OSError):
+            raise
+        except Exception:
+            raise RuntimeError("恢复校验未通过，请核对备份、密钥包和口令") from None
+        return
     need(
         os.geteuid() == 0 and sys.platform == "linux", "请在 VPS 使用 root 或 sudo 运行"
     )
@@ -649,12 +661,6 @@ def main():
                 f"请从原始 {VERSION} ZIP 运行",
             )
             upgrade(archive, action == "upgrade")
-            return
-        if action == "verify-bundle":
-            from .offhost import verify_bundle
-
-            need(len(args) == 2, "用法: sh cloud.sh verify-bundle <数据备份包.zip> <独立密钥包.hck>")
-            verify_bundle(args[0], args[1])
             return
         need(
             not Path(".env").exists()

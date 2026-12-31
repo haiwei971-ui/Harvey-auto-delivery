@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           python -I cloud/build.py
-          archive=Harvey-Cloud-0.2.2-beta.1.zip
+          archive=Harvey-Cloud-0.2.2-beta.3.zip
           python -I "$archive" --help
           mkdir "$RUNNER_TEMP/cloud"
           unzip -q "$archive" -d "$RUNNER_TEMP/cloud"
@@ -59,7 +59,7 @@ jobs:
           import unittest
           loader = unittest.defaultTestLoader
           suite = loader.discover("tests")
-          for module, minimum in (("test_audit_regression", 8), ("test_withdrawal", 8), ("test_cloud_deploy", 8), ("test_022", 16)):
+          for module, minimum in (("test_audit_regression", 8), ("test_withdrawal", 8), ("test_cloud_deploy", 8), ("test_022", 22), ("test_offhost_cli", 2), ("test_healthcheck", 5)):
               if loader.loadTestsFromName(module).countTestCases() < minimum:
                   raise SystemExit(f"Missing regression cases in {module}")
           result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -85,8 +85,12 @@ jobs:
             compose)
               python -m deploy.generate
               docker compose -f compose.vps.yml config --quiet
+              docker compose -f compose.https.yml config --quiet
               docker build -t harveycloud-beta:0.2.2 .
-              docker run --rm --network none harveycloud-beta:0.2.2 python -c 'from app import edge, worker, cloud_watch'
+              docker run --rm --network none harveycloud-beta:0.2.2 python -I -c 'import sys; sys.path.insert(0,"/srv"); from app import edge, worker, cloud_watch, offhost_crypto'
+              docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 \
+                -v "$PWD:/checks:ro" -w /checks -e PYTHONPATH=/checks:/checks/tests \
+                harveycloud-beta:0.2.2 python -B -m unittest -v test_offhost_cli test_healthcheck
               ;;
             *) exit 1 ;;
           esac
