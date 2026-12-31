@@ -2,6 +2,9 @@
 
 import asyncio
 import hashlib
+import os
+import subprocess
+import sys
 import json
 import re
 import secrets
@@ -364,7 +367,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.enterContext(patch.object(m, "ROOT", self.root))
         self.enterContext(chdir(self.root))
-        self.source = tmp / "Harvey-Cloud-0.2.2-beta.3.zip"
+        self.source = tmp / "Harvey-Cloud-0.2.2-beta.4.zip"
         self.data = {
             "tests/fixture": b"test",
             "Dockerfile": b"FROM python:3.12-slim-bookworm\n",
@@ -415,6 +418,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.changed_count = False
         self.watching = False
         self.backup_fail = False
+        self.maintained = set()
         self.calls = []
         self.enterContext(patch.object(m, "command", side_effect=self.fake))
         self.enterContext(patch.object(m, "capacity"))
@@ -438,6 +442,8 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
             if "Health.Status" in a[3] and "range" not in a[3]:
                 return "\n".join(["healthy"] * 7)
             name = a[-1].split("-")[-2]
+            if name == "ops" and Path(".hc/version").read_text().strip() == "0.2.2":
+                return "sha256:old021image healthy " + getattr(self, "ops_volume", m.PROJECT + "_ops")
             return "sha256:old021image healthy" + (
                 " " + m.PROJECT + "_store" + name[-1] if name in m.STORES else ""
             )
@@ -457,6 +463,10 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
                 idx = a.index("exec")
                 slot = a[idx + 2]
                 if a[-1] in ("maintenance", "end_maintenance"):
+                    if a[-1] == "maintenance":
+                        self.maintained.add(slot)
+                    else:
+                        self.maintained.discard(slot)
                     return json.dumps({"maintenance": a[-1] == "maintenance"})
                 sending = self.inflight if slot == "hc01" else 0
                 if self.inflight > 0:
@@ -495,12 +505,15 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
                         "slot": slot.upper(),
                         "live": slot == "hc01",
                         "binding": hashlib.sha256(b"standalone/888812345").hexdigest(),
-                        "maintenance": False,
+                        "maintenance": slot in self.maintained,
                         "paused": False,
                         "databases": dbs,
                     }
                 )
             if "run" in a:
+                if u.RELEASE_021_CODE in a:
+                    self.maintained.discard(a[-1].lower())
+                    return json.dumps({"slot": a[-1], "maintenance": False})
                 if self.backup_fail:
                     raise RuntimeError("backup checksum mismatch")
                 snapshot = dict(backup="upgrade-1700000000000000000-aabbccdd.hdb",
@@ -532,6 +545,22 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
             u.upgrade(self.source, True)
         self.assertEqual(Path(".hc/version").read_text().strip(), "0.2.1")
         self.assertEqual(m.LIVE.read_bytes(), self.live_bytes)
+
+    def test_ops_volume_required_only_from_022_before_any_switch(self):
+        u.upgrade(self.source, False)
+        Path(".hc/version").write_text("0.2.2")
+        with patch.object(u, "old_image_for", return_value="harveycloud-beta:0.2.1"):
+            for build, digest in u.PRIOR_BUILDS.items():
+                Path(".hc/build").write_text(build)
+                Path(".hc/manifest").write_text(digest)
+                for self.ops_volume in ("", m.PROJECT + "_store1", "invalid-mount"):
+                    for apply in (False, True):
+                        with self.subTest(build=build, volume=self.ops_volume, apply=apply):
+                            with self.assertRaisesRegex(RuntimeError, "运营容器"):
+                                u.upgrade(self.source, apply)
+                self.ops_volume = m.PROJECT + "_ops"
+                u.upgrade(self.source, False)
+        self.assertFalse(any("build" in a or "stop" in a or "tag" in a for a in self.calls))
 
     def test_same_version_requires_matched_build_and_manifest(self):
         Path(".hc/version").write_text(VERSION)
@@ -597,6 +626,59 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.assertEqual(Path(".hc/image").read_text(), "sha256:old021image")
         self.assertEqual(Path("app/worker.py").read_text(), "old-021-worker")
         self.assertEqual(m.LIVE.read_bytes(), self.live_bytes)
+
+        self.assertFalse(self.maintained)
+        cleanup = [i for i, a in enumerate(self.calls) if u.RELEASE_021_CODE in a]
+        self.assertEqual(len(cleanup), 5)
+        self.assertLess(max(i for i,a in enumerate(self.calls) if "stop" in a), min(cleanup))
+        self.assertGreater(max(i for i,a in enumerate(self.calls) if "up" in a), max(cleanup))
+        u.upgrade(self.source, False)
+        u.upgrade(self.source, True)
+        self.assertFalse(self.maintained)
+        self.assertEqual(Path(".hc/build").read_text().strip(), BUILD)
+
+    def test_partial_maintenance_is_unwound_before_021_retry(self):
+        def partial(enabled):
+            self.maintained.update(("hc01", "hc02"))
+            raise RuntimeError("interrupted maintenance")
+        with patch.object(u, "set_fleet_maintenance", side_effect=partial):
+            with self.assertRaisesRegex(RuntimeError, "interrupted maintenance"):
+                u.upgrade(self.source, True)
+        self.assertFalse(self.maintained)
+        u.upgrade(self.source, False)
+
+    def test_keep_services_stopped_if_release_cannot_be_confirmed(self):
+        with patch.object(m, "status", side_effect=RuntimeError("late failure")), \
+                patch.object(u, "release_021", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(RuntimeError, "服务保持停止"):
+                u.upgrade(self.source, True)
+        self.assertEqual(Path(".hc/version").read_text().strip(), "0.2.1")
+        self.assertEqual(m.LIVE.read_bytes(), self.live_bytes)
+        self.assertGreater(max(i for i,a in enumerate(self.calls) if "stop" in a),
+                           max(i for i,a in enumerate(self.calls) if "up" in a))
+
+    def test_offline_release_uses_store_and_preserves_seat(self):
+        root = self.root / "seat"
+        key = secrets.token_hex(32)
+        store = Store(root, "HC01", key)
+        store.save("maintenance", maintenance=True, label="demo", until=12345, paused=True)
+        before = dict(store.info)
+        env = dict(os.environ, HC_ROOT=str(root), HC_SLOT="HC01", HC_CONTROL=key)
+        src = str(Path(cs.__file__).resolve().parents[1])
+        code = u.RELEASE_021_CODE.replace('"/srv"', repr(src))
+        def run(slot):
+            return subprocess.run([sys.executable, "-B", "-I", "-c", code, slot],
+                                  env=env, text=True, capture_output=True)
+        self.assertNotEqual(run("HC02").returncode, 0)
+        self.assertTrue(Store(root, "HC01", key).in_maintenance())
+        self.assertEqual(json.loads(run("HC01").stdout), {"slot": "HC01", "maintenance": False})
+        after = Store(root, "HC01", key).info
+        for k in set(before) - {"events", "maintenance"}:
+            self.assertEqual(before[k], after[k])
+        self.assertFalse(after["maintenance"])
+        self.assertEqual(after["events"][-1][1], "end_maintenance")
+        self.assertEqual(run("HC01").returncode, 0)
+        self.assertEqual(Store(root, "HC01", key).info, after)
 
 
 class ThreeTierMonitoringAndNotificationTests(unittest.IsolatedAsyncioTestCase):
