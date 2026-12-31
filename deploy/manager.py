@@ -18,7 +18,7 @@ from .original import discover
 
 ROOT = Path("/opt/harvey-cloud-020")
 VERSION = "0.2.2"
-BUILD = "0.2.2-beta.3"
+BUILD = "0.2.2-beta.4"
 IMAGE = f"harveycloud-beta:{VERSION}"
 PROJECT = "harveycloud020"
 DOMAIN = os.environ.get("HC_DOMAIN", "").strip().lower()

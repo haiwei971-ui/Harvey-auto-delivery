@@ -15,10 +15,11 @@ from pathlib import Path
 from . import manager as m
 
 VERSION = "0.2.2"
-BUILD = "0.2.2-beta.3"
+BUILD = "0.2.2-beta.4"
 
 # Bind each accepted same-version build to its own distributed manifest.
 PRIOR_BUILDS = {
+    "0.2.2-beta.3": "84962b00eb114f067a9bfcd23e4cb54f2f23173c589cacd64d0faac91bf5026a",
     "0.2.2-beta.1": "ff38c56b22a616b8d44bf39e8c8348922dbb37202d4d714197adf148a61d0d7a",
     "0.2.2-beta.2": "ad8947543c2a1f2c898620e7696d17494e10c485771a791168c09a3e42117f86",
 }
@@ -116,6 +117,38 @@ with urllib.request.urlopen(req, timeout=20) as r:
         raise SystemExit(1)
 print(json.dumps({"maintenance": body["store"]["maintenance"]}))
 """
+
+# The 0.2.1 service has no end_maintenance API. If a new worker marked
+# the seat, release it with the candidate's Store only after all writers stop.
+RELEASE_021_CODE = """
+import asyncio, json, os, pathlib, sys
+sys.path.insert(0, "/srv")
+from app.cloud_store import Store
+
+root = pathlib.Path(os.environ["HC_ROOT"])
+slot = os.environ["HC_SLOT"]
+path = root / "membership.json"
+if slot != sys.argv[1] or path.is_symlink() or path.with_suffix(".new").is_symlink():
+    raise RuntimeError("席位归属或维护文件路径异常")
+if path.exists():
+    store = Store(root, slot, os.environ["HC_CONTROL"], os.environ.get("HC_SELLER", ""))
+    if store.in_maintenance():
+        asyncio.run(store.change({"action": "end_maintenance"}))
+    if Store(root, slot, os.environ["HC_CONTROL"]).in_maintenance():
+        raise RuntimeError("维护标记仍然存在")
+print(json.dumps({"slot": slot, "maintenance": False}))
+"""
+
+
+def release_021():
+    for slot in m.STORES:
+        raw = m.dc(
+            "run", "-T", "--pull", "never", "--no-deps", "--rm", slot,
+            "python", "-I", "-c", RELEASE_021_CODE, slot.upper(), capture=True,
+        )
+        m.need(json.loads(raw) == {"slot": slot.upper(), "maintenance": False},
+               "未能核对席位维护状态")
+
 
 OFFLINE_BACKUP_CODE = """
 import asyncio, fcntl, json, os, pathlib, secrets, sqlite3, sys
@@ -304,7 +337,7 @@ def verify_running_containers(old_id: str, src_version: str):
             "docker",
             "inspect",
             "-f",
-            '{{.Image}} {{.State.Health.Status}} {{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}',
+            '{{.Image}} {{.State.Health.Status}} {{range .Mounts}}{{if eq .Destination "/data"}}{{if and (eq .Type "volume") .RW}}{{.Name}}{{else}}invalid-mount{{end}}{{end}}{{end}}',
             m.PROJECT + "-" + name + "-1",
             capture=True,
         ).split()
@@ -320,7 +353,7 @@ def verify_running_containers(old_id: str, src_version: str):
                 "请核对席位配置",
             )
             m.need(flags == expected, "旧工作区的镜像、状态或数据卷不匹配")
-        elif name == "ops" and src_version != "0.2.0" and len(flags) == 3:
+        elif name == "ops" and src_version == "0.2.2":
             m.need(
                 flags == [*expected, m.PROJECT + "_ops"],
                 "运营容器的镜像、状态或数据卷不匹配",
@@ -415,7 +448,7 @@ def preflight_modern(src_version: str):
             not marker.is_symlink() and marker.is_file()
             and not manifest.is_symlink() and manifest.is_file()
             and PRIOR_BUILDS.get(marker.read_text().strip()) == manifest.read_text().strip(),
-            "仅支持已核实的 0.2.2-beta.1 或 beta.2 构建，禁止重复升级或降级",
+            "仅支持已核实的 0.2.2-beta.1、beta.2 或 beta.3 构建，禁止重复升级或降级",
         )
     m.need(not Path(".env").exists(), "存在非预期 .env 文件，停止升级")
     check_base_files()
@@ -621,6 +654,7 @@ def switch(stage, mark, *, modern=False, src_version="0.2.0", old_id="",
     entries = [p.name for p in stage.iterdir() if p.name != ".hc"] + markers
     touched = []
     started = False
+    release_before_021 = False
     print("旧版程序保留在", backup, flush=True)
     try:
         for name in entries:
@@ -637,6 +671,8 @@ def switch(stage, mark, *, modern=False, src_version="0.2.0", old_id="",
         started = True
         if modern:
             up(m.STORES)
+            # Set before the loop, which may fail after changing only some seats.
+            release_before_021 = src_version == "0.2.1"
             set_fleet_maintenance(True)
             verify_post_upgrade(live_slots, watermarks)
             up(("portal", "ops"))
@@ -648,8 +684,14 @@ def switch(stage, mark, *, modern=False, src_version="0.2.0", old_id="",
             set_fleet_maintenance(False)
     except BaseException:
         print("升级未完成，正在恢复旧版程序和镜像。请保留回退目录", flush=True)
+        release_error = None
         if modern and started:
             m.dc("stop", timeout=180)
+            if release_before_021:
+                try:
+                    release_021()
+                except Exception as exc:
+                    release_error = exc
         for name, had_old, from_stage in reversed(touched):
             src = m.ROOT / name
             if from_stage and src.exists():
@@ -658,6 +700,10 @@ def switch(stage, mark, *, modern=False, src_version="0.2.0", old_id="",
                 os.replace(backup / name, src)
         if modern and old_id and old_image_for(src_version) == m.IMAGE:
             m.command("docker", "tag", old_id, m.IMAGE)
+        if release_error is not None:
+            raise RuntimeError(
+                "旧程序已还原，未能确认维护状态已清除。服务保持停止，请保留回退目录并逐席位复核"
+            ) from release_error
         if started or modern:
             up()
             if modern and src_version != "0.2.1":
