@@ -457,6 +457,8 @@ function dashboard() {
   );
   show("stopNow", !!d.web?.enabled);
   show("replyHint", !!d.web);
+  for (const el of document.querySelectorAll("#reply input, #reply select, #reply button, #reply textarea"))
+    el.disabled = !!d.web;
   show("cookieLine", !d.mock);
   show("clear", !d.mock || d.settings.cookie);
   text("attention", "需介入 " + d.attention);
@@ -1591,6 +1593,7 @@ async function replies() {
       ),
     ),
   );
+  if (state.web) for (const el of $("replyList").querySelectorAll("button")) el.disabled = true;
   if (!rules.length) text("replyList", "暂无规则");
 }
 form("reply", async () => {
@@ -1605,7 +1608,9 @@ form("reply", async () => {
 function channel() {
   const sel = field("prefs", "channel");
   for (const opt of sel.options) {
-    if (opt.value !== "off") opt.disabled = Boolean(workspace && state?.mock);
+    if (opt.value !== "off") {
+      opt.disabled = Boolean(workspace && (state?.mock || !["bark", "wecom"].includes(opt.value)));
+    }
   }
   if (workspace && state?.mock && sel.value !== "off") sel.value = "off";
   const c = value("prefs", "channel");
@@ -1780,9 +1785,11 @@ $("prefs").addEventListener("input", () => {
 form("prefs", async () => {
   const payload = data("prefs");
   const auth =
-    workspace && payload.channel !== "off"
+    workspace && (payload.channel !== "off" || state.settings.configured)
       ? await verifyAdmin(
-          "确认启用或更新外部异常告警？仅向受审地址发送脱敏异常与恢复摘要，绝不发送卡密或 Cookie。",
+          payload.channel === "off"
+            ? "确认关闭手机告警？关闭后只保留站内通知。"
+            : "确认启用或更新手机告警？仅发送脱敏异常与恢复摘要。",
         )
       : token;
   if (!auth) return;
