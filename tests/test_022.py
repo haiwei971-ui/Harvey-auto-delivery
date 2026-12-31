@@ -29,7 +29,7 @@ from app.edge import panel
 from app.goofish_client import GoofishClient
 from app.main import create_app
 from app.notifier import heartbeat_target, target
-from app.offhost_crypto import build_offhost_files, open_key_file, verify_offhost_bundle
+from app.offhost_crypto import parse_env_text, seal_key_file, build_offhost_files, open_key_file, verify_offhost_bundle
 from deploy import manager as m
 from deploy import offhost as host_offhost
 from deploy import tunnel
@@ -79,6 +79,19 @@ class AuthIsolationAndMaintenanceTests(unittest.IsolatedAsyncioTestCase):
             "X-Workspace": "HC01",
             "Authorization": "Bearer " + login.json()["token"],
         }
+
+    async def test_revoked_during_confirmation_never_gets_proof(self):
+        seat = self.seats["HC01"]
+        async def revoke_while_checking(fn, *args):
+            value = fn(*args)
+            seat.sessions.clear()
+            return value
+        with patch("app.cloud_store.asyncio.to_thread", side_effect=revoke_while_checking):
+            response = await self.portal.post(
+                "/cloud/confirm", headers=self.headers, json={"password": self.password}
+            )
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(seat.proofs)
 
     async def test_login_bruteforce_and_lock_never_starve_confirm(self):
         # Anonymous confirm without valid Bearer token rejects with 401 before touching buckets.
@@ -351,7 +364,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.enterContext(patch.object(m, "ROOT", self.root))
         self.enterContext(chdir(self.root))
-        self.source = tmp / "Harvey-Cloud-0.2.2-beta.1.zip"
+        self.source = tmp / "Harvey-Cloud-0.2.2-beta.3.zip"
         self.data = {
             "tests/fixture": b"test",
             "Dockerfile": b"FROM python:3.12-slim-bookworm\n",
@@ -397,6 +410,10 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.upgraded = False
         self.inflight = 0
         self.uncertain = 0
+        self.armed = False
+        self.missing_web = False
+        self.changed_count = False
+        self.watching = False
         self.backup_fail = False
         self.calls = []
         self.enterContext(patch.object(m, "command", side_effect=self.fake))
@@ -405,6 +422,8 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
 
     def fake(self, *a, **kw):
         self.calls.append(a)
+        if a[1] == "ps" and "--filter" in a and "--no-trunc" not in a:
+            return "watching" if self.watching else ""
         if a[1] == "ps" and "--no-trunc" in a:
             return ""
         if a[1] == "image":
@@ -443,10 +462,11 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
                 if self.inflight > 0:
                     self.inflight -= 1
                 uv = 202 if self.upgraded else 0
-                since = 0.0 if self.upgraded else (100.0 if slot == "hc01" else 0.0)
+                since = 0.0 if self.upgraded else (100.0 if self.armed and slot == "hc01" else 0.0)
                 dbs = {
                     "mock": {
-                        "user_version": uv,
+                        "user_version": 0 if slot == "hc01" else uv,
+                        "cards": 10,
                         "orders": 3,
                         "used_cards": 2,
                         "withdrawals": 0,
@@ -460,6 +480,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
                 if slot == "hc01":
                     dbs["web"] = {
                         "user_version": uv,
+                        "cards": 7 if self.upgraded and self.changed_count else 8,
                         "orders": 5,
                         "used_cards": 4,
                         "withdrawals": 1,
@@ -473,6 +494,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
                     {
                         "slot": slot.upper(),
                         "live": slot == "hc01",
+                        "binding": hashlib.sha256(b"standalone/888812345").hexdigest(),
                         "maintenance": False,
                         "paused": False,
                         "databases": dbs,
@@ -481,18 +503,56 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
             if "run" in a:
                 if self.backup_fail:
                     raise RuntimeError("backup checksum mismatch")
-                return json.dumps(
-                    {
-                        "mock": {
-                            "backup": "upgrade-1700000000000000000-aabbccdd.hdb",
-                            "user_version": 0,
-                            "orders": 3,
-                            "used_cards": 2,
-                            "withdrawals": 0,
-                        }
-                    }
-                )
+                snapshot = dict(backup="upgrade-1700000000000000000-aabbccdd.hdb",
+                                user_version=0, cards=10, orders=3, used_cards=2, withdrawals=0)
+                backups = {"mock": snapshot}
+                if "hc01" in a and not self.missing_web:
+                    backups["web"] = dict(snapshot, cards=8, orders=5, used_cards=4, withdrawals=1)
+                return json.dumps(backups)
         raise AssertionError(a)
+
+    def test_never_touch_watcher_or_armed_shop(self):
+        self.watching = True
+        with self.assertRaisesRegex(RuntimeError, "观察任务"):
+            u.upgrade(self.source, True)
+        self.watching = False
+        self.armed = True
+        for apply in (False, True):
+            with self.assertRaisesRegex(RuntimeError, "关闭自动发货"):
+                u.upgrade(self.source, apply)
+        self.assertFalse(any("build" in a or "stop" in a for a in self.calls))
+
+    def test_missing_web_snapshot_and_inventory_loss_must_abort(self):
+        self.missing_web = True
+        with self.assertRaisesRegex(RuntimeError, "加密备份"):
+            u.upgrade(self.source, True)
+        self.missing_web = False
+        self.changed_count = True
+        with self.assertRaisesRegex(RuntimeError, "业务数量不符"):
+            u.upgrade(self.source, True)
+        self.assertEqual(Path(".hc/version").read_text().strip(), "0.2.1")
+        self.assertEqual(m.LIVE.read_bytes(), self.live_bytes)
+
+    def test_same_version_requires_matched_build_and_manifest(self):
+        Path(".hc/version").write_text(VERSION)
+        for build, digest in u.PRIOR_BUILDS.items():
+            Path(".hc/build").write_text(build)
+            Path(".hc/manifest").write_text(digest)
+            with patch.object(u, "old_image_for", return_value="harveycloud-beta:0.2.1"):
+                self.assertEqual(u.preflight()[0], VERSION)
+            Path(".hc/manifest").write_text(next(d for d in u.PRIOR_BUILDS.values() if d != digest))
+            with self.assertRaisesRegex(RuntimeError, "禁止重复升级"):
+                u.preflight()
+        Path(".hc/build").write_text(BUILD)
+        with self.assertRaisesRegex(RuntimeError, "禁止重复升级"):
+            u.preflight()
+
+    def test_unrelated_operator_files_survive_and_repeat_is_refused(self):
+        Path("local-notes").write_text("operator")
+        u.upgrade(self.source, True)
+        self.assertEqual(Path("local-notes").read_text(), "operator")
+        with self.assertRaisesRegex(RuntimeError, "禁止重复升级"):
+            u.upgrade(self.source, True)
 
     def test_preflight_checks_live_and_blocks_inflight_or_uncertain(self):
         u.upgrade(self.source, False)
@@ -560,10 +620,13 @@ class ThreeTierMonitoringAndNotificationTests(unittest.IsolatedAsyncioTestCase):
             heartbeat_target("https://hc-ping.com/11111111-2222-4333-8444-555555555555").host,
             "hc-ping.com",
         )
-        self.assertEqual(
-            heartbeat_target("https://status.mybrand.io/api/push/AbCdEf123456").path,
-            "/api/push/AbCdEf123456",
-        )
+        with patch.dict("os.environ", {"HC_HEARTBEAT_HOST": "status.mybrand.io"}):
+            self.assertEqual(
+                heartbeat_target("https://status.mybrand.io/api/push/AbCdEf123456").path,
+                "/api/push/AbCdEf123456",
+            )
+            with self.assertRaises(ValueError):
+                heartbeat_target("https://unapproved.mybrand.io/api/push/AbCdEf123456")
         for bad_hb in [
             "http://hc-ping.com/11111111-2222-4333-8444-555555555555",
             "https://1.1.1.1/api/push/AbCdEf123456",
@@ -573,6 +636,39 @@ class ThreeTierMonitoringAndNotificationTests(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(ValueError):
                 heartbeat_target(bad_hb)
+
+    async def test_monitor_write_failure_keeps_last_config(self):
+        from app.ops_monitor import OpsMonitor
+
+        monitor = OpsMonitor("x" * 48, AsyncMock(return_value=[]))
+        with patch.object(monitor, "_persist", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                await monitor.configure(dict(channel="bark", endpoint="https://api.day.app/DeviceKey12345678"))
+        self.assertFalse(monitor.view()["configured"])
+
+    async def test_retries_are_independent_and_never_announce_false_recovery(self):
+        from app.ops_monitor import OpsMonitor
+
+        row = dict(slot="HC01", status="active", healthy=True, backup_healthy=False,
+                   until=int(time.time()) + 3600)
+        monitor = OpsMonitor("x" * 48, AsyncMock(return_value=[row]))
+        await monitor.configure(dict(channel="bark", endpoint="https://api.day.app/DeviceKey12345678"))
+        with patch("app.ops_monitor.notify", side_effect=[False, False, True, True, True, True, True]) as notify:
+            await monitor.tick()
+            self.assertEqual(monitor.view()["pending_alerts"], 1)
+            await monitor.tick()
+            await monitor.tick()
+            self.assertEqual(monitor.view()["pending_alerts"], 0)
+            self.assertEqual(notify.await_count, 4)
+            row["status"] = "unreachable"
+            await monitor.tick()
+            self.assertEqual(notify.await_count, 5)
+            row.update(status="active", maintenance=True)
+            await monitor.tick()
+            self.assertEqual(notify.await_count, 5)
+            row.update(maintenance=False, backup_healthy=True)
+            await monitor.tick()
+            self.assertEqual(notify.await_count, 7)
 
     async def test_store_live_notifications_dedup_recovery_and_zero_leak(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -707,7 +803,7 @@ class ThreeTierMonitoringAndNotificationTests(unittest.IsolatedAsyncioTestCase):
                         pass
                     self.assertEqual(len(sent_messages), 1)
                     self.assertIn("【Harvey HC02 · 重要】库存不足", sent_messages[0])
-                    for secret_val in ("SECRET-CARD", TEST_COOKIE, "123456789"):
+                    for secret_val in ("SECRET-CARD", TEST_COOKIE, "123456789", PRODUCT):
                         self.assertNotIn(secret_val, sent_messages[0])
 
                     # Simulate backup failure twice -> deduplicated to 1 push, then recovery -> 1 push!
@@ -924,16 +1020,18 @@ class OffHostBundleAndSupplyChainTests(unittest.IsolatedAsyncioTestCase):
             f.rename(tmp / "other_install/.hc" / f.name)
         (tmp / "other_install/.hc/version").write_text(f"{VERSION}\n")
         (tmp / "other_install/compose.vps.yml").write_text("name: harveycloud020\n")
-        other_out = await asyncio.to_thread(
-            build_offhost_files,
-            tmp / "other_install",
-            {s: tmp / "empty_" / s for s in SLOTS},
-            passphrase,
-            tmp / "other_out",
-        )
+        # An empty set of volumes can never count as a successful backup.
+        with self.assertRaisesRegex(ValueError, "缺少模拟库"):
+            await asyncio.to_thread(
+                build_offhost_files, tmp / "other_install",
+                {s: tmp / "empty_" / s for s in SLOTS}, passphrase, tmp / "other_out",
+            )
+        envs = {p.stem: parse_env_text(p.read_text()) for p in (tmp / "other_install/.hc").glob("*.env")}
+        other_key = tmp / "other.hck"
+        other_key.write_bytes(await asyncio.to_thread(seal_key_file, envs, passphrase))
         with self.assertRaisesRegex(ValueError, "key_set_id"):
             await asyncio.to_thread(
-                verify_offhost_bundle, bundle, Path(other_out["keys"]), passphrase
+                verify_offhost_bundle, bundle, other_key, passphrase
             )
 
         # Single-byte tamper inside bundle entry fails SHA256SUMS verification.
@@ -955,6 +1053,8 @@ class OffHostBundleAndSupplyChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(https_compose, r"image:\s+caddy:\d+\.\d+\.\d+-alpine")
         dockerfile = (repo / "Dockerfile").read_text("utf-8")
         self.assertIn("FROM python:3.12-slim-bookworm", dockerfile)
+        for image in (tunnel.IMAGE, https_compose, dockerfile):
+            self.assertRegex(image, r"@sha256:[0-9a-f]{64}(?:\s|$)")
         ci_file = repo / ".github/workflows/ci.yml"
         if ci_file.is_file():
             ci_text = ci_file.read_text("utf-8")
