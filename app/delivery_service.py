@@ -50,6 +50,26 @@ def classify_cloud_notice(message: str) -> str:
     return "紧急"
 
 
+def cloud_summary(message: str) -> str:
+    """Never send interpolated product, order, cookie or exception text to a phone."""
+    for start, summary in (
+        ("自动备份未通过", "自动备份未通过，请检查磁盘与快照"),
+        ("自动备份已恢复", "自动备份已恢复正常"),
+        ("连接已恢复", "连接已恢复，请核对发货状态"),
+        ("资源预警", "资源预警，请检查工作区负载"),
+        ("预警解除", "资源预警已解除"),
+        ("网络中断", "网络中断，任务已暂停"),
+        ("任务暂停", "任务暂停，请核对登录状态"),
+    ):
+        if message.startswith(start):
+            return summary
+    if "库存不足" in message:
+        return "库存不足，请登录工作区检查库存"
+    if "只读" in message:
+        return "已转只读，请检查登录状态及积压订单"
+    return "发货异常，请登录工作区核对订单"
+
+
 async def note(s, message, *, cloud=False):
     account = await s.get(Account, 1)
     status = "local" if account.channel == "off" else "pending"
@@ -59,6 +79,20 @@ async def note(s, message, *, cloud=False):
             status = "local"
         elif level != "恢复":
             cutoff = time.time() - DEDUP_WINDOW
+            # A new outage after recovery must alert even inside the dedup window.
+            recovery = None
+            if message.startswith("自动备份未通过"):
+                recovery = "自动备份已恢复"
+            elif message.startswith(("网络中断", "任务暂停")):
+                recovery = "连接已恢复"
+            elif message.startswith("资源预警"):
+                recovery = message.replace("资源预警", "预警解除", 1)
+            if recovery:
+                last_ok = await s.scalar(
+                    select(Notice.created_at).where(Notice.message.startswith(recovery))
+                    .order_by(Notice.id.desc()).limit(1)
+                )
+                cutoff = max(cutoff, last_ok or 0)
             recent = await s.scalar(
                 select(Notice.id)
                 .where(
@@ -1139,7 +1173,7 @@ class DeliveryService:
             level = classify_cloud_notice(n.message)
             tag = "恢复" if level == "恢复" else "重要" if level == "重要" else "紧急"
             marker = f"【Harvey {self.store.slot} · {tag}】"
-            ok = await notify(channel, endpoint, chat_id, marker + n.message, cloud=True)
+            ok = await notify(channel, endpoint, chat_id, marker + cloud_summary(n.message), cloud=True)
         else:
             marker = "【模拟】" if self.db.config.mock else "【Harvey】"
             ok = await notify(channel, endpoint, chat_id, marker + n.message)
