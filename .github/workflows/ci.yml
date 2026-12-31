@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           python -I cloud/build.py
-          archive=Harvey-Cloud-0.2.2-beta.3.zip
+          archive=Harvey-Cloud-0.2.2-beta.4.zip
           python -I "$archive" --help
           mkdir "$RUNNER_TEMP/cloud"
           unzip -q "$archive" -d "$RUNNER_TEMP/cloud"
