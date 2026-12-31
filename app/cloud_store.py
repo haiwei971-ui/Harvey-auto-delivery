@@ -389,6 +389,10 @@ class Store(Access):
                         fail(401, "账号、密码或邀请码无效")
                     if not self.active():
                         fail(403, "席位不可用")
+                    # Password derivation yields to logout, revocation and maintenance.
+                    if self.in_maintenance():
+                        fail(503, MAINTENANCE_DETAIL, MAINTENANCE_HEADERS)
+                    self.authenticate(authorization or "", None)
                     self.confirm_attempts.pop(identity["session"], None)
                     proof = secrets.token_urlsafe(32)
                     self.proofs = {
