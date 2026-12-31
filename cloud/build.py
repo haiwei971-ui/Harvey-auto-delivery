@@ -1,4 +1,4 @@
-"""Build Harvey Cloud 0.2.0 in a temporary tree. No network or VPS required."""
+"""Build Harvey Cloud 0.2.1 in a temporary tree. No network or VPS required."""
 
 import hashlib
 import os
@@ -9,10 +9,12 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-OUTPUT = ROOT / "Harvey-Cloud-0.2.0-beta.1.zip"
-PATCH = HERE / "v0.2.0.patch"
-PATCH_SHA256 = "4f03a80e68e4c7e4ee39de60a4f79cd9979be95e7bae6a7e645bbf5565aa89c9"
-TREE_SHA256 = "f01edc325f8b037bfd4da0fc57992352062a2eacaf73ef24527cd6efaf901e40"
+OUTPUT = ROOT / "Harvey-Cloud-0.2.1-beta.1.zip"
+PATCHES = (
+    (HERE / "v0.2.0.patch", "4f03a80e68e4c7e4ee39de60a4f79cd9979be95e7bae6a7e645bbf5565aa89c9"),
+    (HERE / "v0.2.1.patch", "18dff6ea9547b3f79afeb97760745f3a13b99605ccdd71858820ba348c783dc4"),
+)
+TREE_SHA256 = "58af5780416bd5cd675b3f58e4b98aa8e94f7000b90f3afd3994d65af53218aa"
 FILES = """.dockerignore
 .gitignore
 Dockerfile
@@ -51,6 +53,7 @@ deploy/__init__.py
 deploy/generate.py
 deploy/manager.py
 deploy/tunnel.py
+deploy/upgrade.py
 deploy/vps/Caddyfile
 deploy/vps/location.conf
 docs/customer.md
@@ -63,6 +66,7 @@ tests/cloud_ui.py
 tests/fixtures/synthetic-sales.json
 tests/realtime.py
 tests/soak.py
+tests/test_021.py
 tests/test_business.py
 tests/test_cloud.py
 tests/test_delivery.py
@@ -74,6 +78,7 @@ tests/test_release_guards.py
 tests/test_sold_snapshots.py
 tests/test_tls_recovery.py
 tests/test_tunnel.py
+tests/test_upgrade021.py
 web/app.js
 web/cloud.css
 web/harvey-f92c5692.webp
@@ -130,9 +135,6 @@ def digest(data):
 
 
 def build():
-    patch = PATCH.read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n") + b"\n"
-    if digest(patch) != PATCH_SHA256:
-        raise SystemExit("云端源码补丁校验失败，请使用相同版本的原始文件。")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp)
         for name in BASE:
@@ -140,13 +142,17 @@ def build():
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        subprocess.run(
-            ["git", "apply", "--binary", "--whitespace=nowarn", "-"],
-            input=patch,
-            cwd=src,
-            env=env,
-            check=True,
-        )
+        for path, expected in PATCHES:
+            patch = path.read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n") + b"\n"
+            if digest(patch) != expected:
+                raise SystemExit(f"{path.name} 校验失败，请使用相同版本的原始文件。")
+            subprocess.run(
+                ["git", "apply", "--binary", "--whitespace=nowarn", "-"],
+                input=patch,
+                cwd=src,
+                env=env,
+                check=True,
+            )
         data = {name: (src / name).read_bytes() for name in FILES}
         sums = "".join(f"{digest(b)}  {n}\n" for n, b in data.items()).encode()
         if digest(sums) != TREE_SHA256:
@@ -155,7 +161,7 @@ def build():
         dest = src / OUTPUT.name
         with zipfile.ZipFile(dest, "w") as archive:
             for name, body in data.items():
-                entry = zipfile.ZipInfo(name, (2026, 12, 29, 0, 0, 0))
+                entry = zipfile.ZipInfo(name, (2026, 12, 31, 0, 0, 0))
                 entry.external_attr = 0o100644 << 16
                 entry.create_system = 3
                 archive.writestr(
