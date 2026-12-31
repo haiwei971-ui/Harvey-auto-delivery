@@ -1,4 +1,4 @@
-"""Run with python3 -I Harvey-Cloud-0.2.2-beta.1.zip check."""
+"""Run with python3 -I Harvey-Cloud-0.2.2-beta.3.zip check."""
 from deploy.manager import run
 
 if __name__ == "__main__":
