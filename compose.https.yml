@@ -1,0 +1,17 @@
+name: harveycloud020https
+services:
+  https:
+    image: caddy:2-alpine
+    environment:
+      HC_DOMAIN: "${HC_DOMAIN:-localhost}"
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.12
+    volumes: ["./deploy/vps/Caddyfile:/etc/caddy/Caddyfile:ro","tls:/data","config:/config"]
+    logging:
+      options: {max-size: 2m, max-file: "2"}
+volumes:
+  tls: {}
+  config: {}

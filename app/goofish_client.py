@@ -48,6 +48,7 @@ class GoofishClient(XianyuClient):
 
     def __init__(self, db, transport=None, connect=socket):
         self.db = db
+        self.store = None
         self.api = MTop(transport)
         self.connect = connect
         self.seller = self.device = ""
@@ -96,6 +97,10 @@ class GoofishClient(XianyuClient):
 
     async def heartbeat(self, cookie):
         values = cookie_fields(cookie)
+        if self.store and (
+            not self.store.active() or self.store.seller != values["unb"]
+        ):
+            raise WebError("该账号未获本席位授权")
         async with self.db.session() as s:
             pin = await s.get(WebBinding, 1)
         if pin and pin.seller != values["unb"]:
@@ -382,6 +387,8 @@ class GoofishClient(XianyuClient):
             raise Hold()
         chat, cid = prepared[3:]
         self.im_stage = "消息回执未确认"
+        if self.store and (not self.store.active() or self.seller != self.store.seller):
+            raise Hold()
         await chat.deliver(cid, self.seller, buyer_id, body)
         self.im_stage = "消息回执通过"
         async with self.db.write() as s:
@@ -391,6 +398,8 @@ class GoofishClient(XianyuClient):
             job.status = "im_ack"
         await self.verify(job)
         # The secret belongs only in the buyer's IM, never in a public proof field.
+        if self.store and (not self.store.active() or self.stopping.is_set()):
+            raise Hold()
         await self.api.post(
             CONSIGN,
             {"orderId": key, "newUnconsign": True, "picList": [], "tradeText": ""},

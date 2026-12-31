@@ -6,6 +6,8 @@
 !web/*.html
 !web/*.css
 !web/*.js
+!web/harvey-f92c5692.webp
+!web/harvey-h-v1.png
 !LICENSE
 
 **/__pycache__/

@@ -66,7 +66,7 @@ class Access:
 
 def require_master(request: Request):
     if not request.state.master:
-        raise HTTPException(403, "请重新输入管理员令牌确认此操作")
+        raise HTTPException(403, "请重新验证身份以确认此操作")
 
 
 class ApiGuard:
@@ -92,6 +92,8 @@ class ApiGuard:
             identity = access.authenticate(
                 headers.get("authorization", ""), (scope.get("client") or ("local",))[0]
             )
+            if hasattr(access, "check_proof"):
+                access.check_proof(identity, headers.get("x-confirm", ""))
         except HTTPException as exc:
             return await deny(exc.status_code, exc.detail, exc.headers)
         scope.setdefault("state", {}).update(identity)
@@ -131,6 +133,11 @@ class ApiGuard:
                 and access.sessions.get(identity["session"], 0) <= time.monotonic()
             ):
                 return await deny(401, "登录无效或已过期")
+            if hasattr(access, "active") and (
+                not access.active()
+                or access.sessions.get(identity["session"], 0) <= time.monotonic()
+            ):
+                return await deny(401, "席位或会话失效")
             delivered = False
 
             async def replay():

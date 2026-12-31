@@ -131,6 +131,22 @@ class CardKey(Base):
     )
 
 
+class Withdrawal(Base):
+    """An immutable local withdrawal, separate from confirmed platform sales."""
+
+    __tablename__ = "withdrawals"
+    card_id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[str | None] = mapped_column(unique=True)
+    action: Mapped[str]
+    at: Mapped[float] = mapped_column(default=time.time)
+    __table_args__ = (
+        CheckConstraint(
+            "(action='manual' AND order_id IS NOT NULL) OR "
+            "(action='void' AND order_id IS NULL)"
+        ),
+    )
+
+
 class OrderLog(Base):
     __tablename__ = "jobs"
     # 'reply:' is reserved. Platform IDs cannot contain ':'.
@@ -408,6 +424,41 @@ class Database:
                     break
         return remaining - before
 
+    async def recover_dispatch(self, s, account, *, disarm=False):
+        """Resolve interrupted writes only when the previous dispatcher is gone."""
+        # A previous process may have sent successfully before crashing.
+        res = await s.execute(
+            update(OrderLog).where(OrderLog.status == "sending").values(status="review")
+        )
+        accepted = await s.execute(
+            update(OrderLog).where(OrderLog.status == "im_ack").values(status="im_only")
+        )
+        if self.config.direct and (disarm or accepted.rowcount or res.rowcount):
+            # Crash while a remote write may be in flight. Restoring a
+            # database flag must not arm the rest of the queue.
+            await s.execute(update(WebBinding).values(since=0, baseline="[]"))
+            await s.execute(
+                update(OrderLog)
+                .where(OrderLog.status.in_(("queued", "unmapped", "empty")))
+                .values(status="held")
+            )
+            record(s, "web.interrupted")
+        if accepted.rowcount:
+            s.add(
+                Notice(
+                    message=f"有 {accepted.rowcount} 笔私信已受理，平台发货待核实，禁止重发",
+                    status="local" if account.channel == "off" else "pending",
+                )
+            )
+        if res.rowcount:
+            s.add(
+                Notice(
+                    message=f"上次中断，有 {res.rowcount} 笔发送结果待核对",
+                    status="local" if account.channel == "off" else "pending",
+                )
+            )
+        return bool(res.rowcount or accepted.rowcount)
+
     async def start(self):
         self.lock_file = (self.root / "worker.lock").open("a")
         try:
@@ -444,41 +495,7 @@ class Database:
             if account:
                 if self.open(account.check_key) != "harvey":
                     raise RuntimeError("密钥不匹配")
-                # A previous process may have sent successfully before crashing.
-                res = await s.execute(
-                    update(OrderLog)
-                    .where(OrderLog.status == "sending")
-                    .values(status="review")
-                )
-                accepted = await s.execute(
-                    update(OrderLog)
-                    .where(OrderLog.status == "im_ack")
-                    .values(status="im_only")
-                )
-                if self.config.direct and (accepted.rowcount or res.rowcount):
-                    # Crash while a remote write may be in flight. Restoring a
-                    # database flag must not arm the rest of the queue.
-                    await s.execute(update(WebBinding).values(since=0, baseline="[]"))
-                    await s.execute(
-                        update(OrderLog)
-                        .where(OrderLog.status.in_(("queued", "unmapped", "empty")))
-                        .values(status="held")
-                    )
-                    record(s, "web.interrupted")
-                if accepted.rowcount:
-                    s.add(
-                        Notice(
-                            message=f"有 {accepted.rowcount} 笔私信已受理，平台发货待核实，禁止重发",
-                            status="local" if account.channel == "off" else "pending",
-                        )
-                    )
-                if res.rowcount:
-                    s.add(
-                        Notice(
-                            message=f"上次中断，有 {res.rowcount} 笔发送结果待核对",
-                            status="local" if account.channel == "off" else "pending",
-                        )
-                    )
+                await self.recover_dispatch(s, account)
                 return
             s.add(Account(id=1, check_key=self.seal("harvey")))
             if self.config.mock:

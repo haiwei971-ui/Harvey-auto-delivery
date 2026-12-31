@@ -1,0 +1,237 @@
+"""Two separate processes. Public ingress never receives any operator secret."""
+
+import asyncio
+import os
+import re
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from . import VERSION
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
+
+from .cloud_store import SLOTS, body, fail
+from .security import Access, SESSION_TTL
+
+WEB = Path(__file__).resolve().parent.parent / "web"
+SAFE = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Permissions-Policy": "microphone=(), camera=(), geolocation=()",
+}
+
+
+def panel(private, transport=None, operator=None, keys=None):
+    if private:
+        operator = operator or os.environ["HC_OPERATOR"]
+        keys = keys or {s: os.environ["CONTROL_" + s] for s in SLOTS}
+        if len(operator) < 40 or len({operator, *keys.values()}) != 6:
+            raise ValueError("请初始化独立的运营密钥")
+        access = Access(operator)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with httpx.AsyncClient(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(65, connect=4, pool=3),
+            limits=httpx.Limits(max_connections=48),
+        ) as c:
+            app.state.c = c
+            yield
+
+    app = FastAPI(
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
+
+    @app.middleware("http")
+    async def secure(request, call_next):
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logging.error("edge %s", type(exc).__name__)
+            response = JSONResponse({"detail": "服务暂不可用，请检查席位状态"}, 503)
+        response.headers.update(SAFE)
+        return response
+
+    @app.get("/")
+    async def index():
+        return FileResponse(WEB / ("ops.html" if private else "index.html"))
+
+    @app.get("/web/{asset}")
+    async def static(asset: str):
+        if asset not in ("harvey-f92c5692.webp", "harvey-h-v1.png") and asset not in (
+            ("ops.js", "ops.css") if private else ("app.js", "styles.css", "cloud.css")
+        ):
+            fail(404, "资源不存在")
+        return FileResponse(WEB / asset)
+
+    @app.get("/healthz")
+    async def health():
+        return {
+            "ok": True,
+            "version": VERSION,
+            "service": "ops" if private else "portal",
+        }
+
+    if private:
+
+        @app.get("/healthz/stores")
+        async def ready():
+            async def one(slot):
+                try:
+                    res = await app.state.c.get(
+                        f"http://{slot.lower()}:8000/healthz", timeout=5
+                    )
+                    data = res.json()
+                    return (
+                        res.status_code == 200
+                        and data.get("ok") is True
+                        and data.get("version") == VERSION
+                    )
+                except (httpx.HTTPError, ValueError, AttributeError):
+                    return False
+
+            if not all(await asyncio.gather(*(one(slot) for slot in SLOTS))):
+                fail(503, "工作区状态异常")
+            return {"ok": True, "service": "stores", "version": VERSION}
+
+        def identity(request):
+            auth = request.headers.get("authorization", "")
+            # Throttle guesses for the operator credential, independent of forwarded IPs.
+            return access.authenticate(auth, "console")
+
+        async def manage(slot, payload=None):
+            try:
+                r = await app.state.c.request(
+                    "GET" if payload is None else "POST",
+                    f"http://{slot.lower()}:8000/internal/seat",
+                    headers={"Authorization": "Bearer " + keys[slot]},
+                    json=payload,
+                    timeout=55 if payload else 4,
+                )
+                if r.is_success:
+                    return r.json()
+                if payload is not None:
+                    fail(r.status_code, r.json().get("detail", "操作未完成"))
+            except httpx.HTTPError:
+                pass
+            if payload is not None:
+                fail(503, "店铺暂时不可用，请检查容器")
+            return dict(slot=slot, status="unreachable", healthy=False)
+
+        @app.post("/operator/login")
+        async def admin(request: Request):
+            if not identity(request)["master"]:
+                fail(403, "需要运营密钥")
+            return {"token": access.issue(), "expires_in": SESSION_TTL}
+
+        @app.delete("/operator/login")
+        async def logout(request: Request):
+            access.sessions.pop(identity(request)["session"], None)
+            return {"ok": True}
+
+        @app.get("/operator/stores")
+        async def overview(request: Request):
+            identity(request)
+            return await asyncio.gather(*(manage(slot) for slot in SLOTS))
+
+        @app.post("/operator/stores/{slot}")
+        async def change(slot: str, request: Request):
+            identity(request)
+            if slot not in SLOTS:
+                fail(404, "仅开放五个席位")
+            return await manage(slot, await body(request))
+
+        return app
+
+    # A fixed service map. Ignore caller-supplied hosts, routing hints, cookies and redirect headers.
+    @app.api_route("/{path:path}", methods=["GET", "POST", "DELETE", "PUT"])
+    async def relay(path: str, request: Request):
+        slot = request.headers.get("x-workspace", "")
+        if (
+            slot not in SLOTS
+            or len(request.headers.getlist("x-workspace")) != 1
+            or not (
+                path in ("cloud/login", "cloud/confirm")
+                or re.fullmatch(r"api/[A-Za-z0-9_./-]+", path)
+            )
+            or ".." in path
+            or "//" in path
+            or "/./" in path
+            or (path == "api/session" and request.method != "DELETE")
+        ):
+            fail(404, "请检查工作区编号与入口")
+        headers = {"Accept-Encoding": "identity"}
+        for name in ("authorization", "content-type", "x-confirm"):
+            if len(request.headers.getlist(name)) > 1:
+                fail(400, "重复请求头")
+            if request.headers.get(name):
+                headers[name] = request.headers[name]
+        limit = (
+            4 * 1024**2 if path in ("api/cards", "api/cards/preview") else 128 * 1024
+        )
+        if path.startswith("cloud/"):
+            limit = 4096
+        payload = bytearray()
+        async for piece in request.stream():
+            if len(payload) + len(piece) > limit:
+                fail(413, "请求过大")
+            payload.extend(piece)
+        address = httpx.URL(
+            "http://" + slot.lower() + ":8000/" + path,
+            query=request.scope["query_string"],
+        )
+        c = app.state.c
+        try:
+            r = await c.send(
+                c.build_request(
+                    request.method, address, headers=headers, content=bytes(payload)
+                ),
+                stream=True,
+            )
+        except httpx.HTTPError:
+            fail(503, "店铺暂不可用，请联系运营人员")
+        if r.is_redirect or r.status_code >= 500:
+            code = 503 if r.is_redirect else r.status_code
+            await r.aclose()
+            fail(code, "店铺服务异常，请核对工作台状态后再操作")
+
+        async def chunks():
+            try:
+                async for piece in r.aiter_bytes():
+                    yield piece
+            finally:
+                await r.aclose()
+
+        return StreamingResponse(
+            chunks(),
+            status_code=r.status_code,
+            background=BackgroundTask(r.aclose),
+            headers={
+                k: r.headers[k]
+                for k in ("content-type", "content-disposition", "retry-after")
+                if k in r.headers
+            },
+        )
+
+    return app
+
+
+def portal():
+    return panel(False)
+
+
+def operations():
+    return panel(True)

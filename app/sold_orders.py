@@ -130,6 +130,31 @@ def created(row):
         return 0
 
 
+def consistent_evidence(row, seller):
+    """Secondary fields can veto a trade, never supply missing primary proof."""
+    fields = {
+        "bizorderid": row.get("bizOrderId"),
+        "orderid": row.get("bizOrderId"),
+        "buyerid": row.get("buyerId"),
+        "sellerid": seller,
+        "orderstatus": row.get("orderStatus"),
+        "orderstatusmsg": row.get("orderStatusMsg"),
+    }
+    for part in evidence_parts(row):
+        if not isinstance(part, dict):
+            return False
+        for name, value in part.items():
+            key = name.replace("_", "").lower()
+            if key not in fields:
+                continue
+            expected = fields[key]
+            if type(value) not in (int, str) or expected is None:
+                return False
+            if str(value).strip() != str(expected).strip():
+                return False
+    return True
+
+
 def same_record(row, seller, key, item, buyer):
     return (
         str(row.get("bizOrderId")) == key
@@ -137,6 +162,7 @@ def same_record(row, seller, key, item, buyer):
         and str(row.get("buyerId")) == buyer
         and seller != buyer
         and str(row.get("sellerId", seller)) == seller
+        and consistent_evidence(row, seller)
     )
 
 

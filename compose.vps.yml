@@ -1,0 +1,80 @@
+name: harveycloud020
+x-common: &safe
+  image: harveycloud-beta:0.2.1
+  read_only: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 80
+  mem_limit: 176m
+  memswap_limit: 176m
+  cpus: 0.18
+  cpu_shares: 256
+  stop_grace_period: 60s
+  tmpfs: ["/tmp:size=16m,noexec,nosuid,nodev"]
+  logging:
+    options: {max-size: 3m, max-file: "2"}
+
+x-seller: &seller
+  <<: *safe
+  command: ["uvicorn","app.worker:build","--factory","--host","0.0.0.0","--port","8000","--no-access-log","--no-proxy-headers","--limit-concurrency","12"]
+  environment:
+    HC_ROOT: /data
+
+services:
+  portal:
+    <<: *safe
+    mem_limit: 128m
+    memswap_limit: 128m
+    command: ["uvicorn","app.edge:portal","--factory","--host","0.0.0.0","--port","8000","--no-access-log","--no-proxy-headers","--limit-concurrency","18"]
+    ports: ["127.0.0.1:18721:8000"]
+    networks: [front,seat1,seat2,seat3,seat4,seat5]
+  ops:
+    <<: *safe
+    mem_limit: 112m
+    memswap_limit: 112m
+    cpus: 0.20
+    command: ["uvicorn","app.edge:operations","--factory","--host","0.0.0.0","--port","8000","--no-access-log","--no-proxy-headers","--limit-concurrency","12"]
+    ports: ["127.0.0.1:18722:8000"]
+    env_file: [.hc/ops.env]
+    networks: [private,seat1,seat2,seat3,seat4,seat5]
+  hc01:
+    <<: *seller
+    env_file: [.hc/HC01.env]
+    volumes: [store1:/data]
+    networks: [seat1]
+  hc02:
+    <<: *seller
+    env_file: [.hc/HC02.env]
+    volumes: [store2:/data]
+    networks: [seat2]
+  hc03:
+    <<: *seller
+    env_file: [.hc/HC03.env]
+    volumes: [store3:/data]
+    networks: [seat3]
+  hc04:
+    <<: *seller
+    env_file: [.hc/HC04.env]
+    volumes: [store4:/data]
+    networks: [seat4]
+  hc05:
+    <<: *seller
+    env_file: [.hc/HC05.env]
+    volumes: [store5:/data]
+    networks: [seat5]
+
+volumes:
+  store1: {}
+  store2: {}
+  store3: {}
+  store4: {}
+  store5: {}
+networks:
+  front: {}
+  private: {}
+  seat1: {internal: true}
+  seat2: {internal: true}
+  seat3: {internal: true}
+  seat4: {internal: true}
+  seat5: {internal: true}

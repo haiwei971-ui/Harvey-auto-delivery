@@ -86,6 +86,24 @@ def check(conn, db):
         )
     if not required <= tables:
         raise ValueError("表缺失")
+    # A legacy snapshot can have an empty ledger before its card migration.
+    # A non-empty ledger always requires modern quarantine and recovery blocks.
+    if (
+        "withdrawals" in tables
+        and conn.execute("SELECT 1 FROM withdrawals LIMIT 1").fetchone()
+    ):
+        if (
+            legacy
+            or conn.execute("""
+            SELECT 1 FROM withdrawals w LEFT JOIN cards c ON c.id=w.card_id
+            WHERE c.id IS NULL OR c.status<>'unused' OR c.quarantine<>2
+            OR NOT EXISTS (SELECT 1 FROM recovery_blocks WHERE kind='card' AND value=c.fingerprint)
+            OR (w.action='manual' AND NOT EXISTS
+                (SELECT 1 FROM recovery_blocks WHERE kind='order' AND value=w.order_id))
+            LIMIT 1
+        """).fetchone()
+        ):
+            raise ValueError("手工出库或作废记录异常")
     business = {"sale_facts", "product_costs", "service_cases", "case_entries"}
     if not legacy and business & tables:
         if not business <= tables:

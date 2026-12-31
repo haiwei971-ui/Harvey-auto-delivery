@@ -49,6 +49,7 @@ async def note(s, message):
 class DeliveryService:
     def __init__(self, db: Database, client: XianyuClient):
         self.db = db
+        self.store = None
         self.monitor = monitor.Monitor(db.config)
         self.client = client
         self.web = client if isinstance(client, GoofishClient) else None
@@ -59,6 +60,10 @@ class DeliveryService:
         self.dispatch = asyncio.Lock()
         self.notification_lock = asyncio.Lock()
         self.tasks = []
+        self._dispatcher = None
+        self._watcher = None
+        self._closing = False
+        self._receipt_pending = False
         self.connection = Connection()
         self.workers = {}
         self.manual_scan = 0
@@ -86,9 +91,14 @@ class DeliveryService:
             if self.connection.due is not None:
                 self.reason = "网络暂时不可用，等待自动复查"
                 return
-        await self.probe(refresh=True)
+        if not self.store or self.store.active() or self.db.config.mock:
+            await self.probe(refresh=True)
+        else:
+            self.reason = "请重新检测登录状态"
 
     async def start(self):
+        if self.tasks:
+            raise RuntimeError("后台任务已启动")
         await self.boot()
         for fn, interval in [
             (self.reconnect, 1),
@@ -101,9 +111,81 @@ class DeliveryService:
         ]:
             if fn in (self.poll, self.reconnect) and self.db.config.mock:
                 continue
-            self.tasks.append(
-                asyncio.create_task(self.loop(fn, interval), name=fn.__name__)
-            )
+            task = asyncio.create_task(self.loop(fn, interval), name=fn.__name__)
+            self.tasks.append(task)
+            if fn == self.step:
+                self._dispatcher = task
+                self._watcher = asyncio.create_task(
+                    self._watch_dispatch(interval), name="dispatch_supervisor"
+                )
+
+    def dispatch_ready(self):
+        if self._receipt_pending:
+            return False
+        # No scheduler in manual mode (tests and administrative tools).
+        if self._dispatcher is None:
+            return True
+        return (
+            not self._closing
+            and not self._dispatcher.done()
+            and not self._dispatcher.cancelling()
+            and not self._watcher.done()
+            and all(w["healthy"] for w in self.worker_status() if w["name"] == "step")
+        )
+
+    async def _watch_dispatch(self, interval):
+        """Only replace an exited dispatcher. Never race a slow in-flight write."""
+        delay = 0.5
+        while not self._closing:
+            old = self._dispatcher
+            started = time.monotonic()
+            await asyncio.wait([old])
+            if self._closing:
+                return
+            if not old.cancelled():
+                old.exception()  # retrieve without logging sensitive transport details
+            self.logger.error("dispatch exited unexpectedly")
+            if time.monotonic() - started >= 60:
+                delay = 0.5
+            while not self._closing:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+                try:
+                    async with self.dispatch, self.control:
+                        if self._closing:
+                            return
+                        async with self.db.write() as s:
+                            account = await s.get(Account, 1)
+                            uncertain = await self.db.recover_dispatch(s, account)
+                            record(s, "dispatch.recovered")
+                            await note(
+                                s,
+                                "发货任务异常退出，已安排重启。"
+                                + (
+                                    "发送结果不明的订单已转人工核对，禁止重发。"
+                                    if uncertain
+                                    else "请核对待处理订单。"
+                                ),
+                            )
+                        self._receipt_pending = False
+                        if self.web and uncertain:
+                            # Mirror the atomic WebBinding update in recover_dispatch.
+                            self.web.stopping.set()
+                            self.web.since = 0
+                            self.web.baseline = set()
+                            self.reason = "发货中断，已转只读，请人工核对"
+                        if self._closing:
+                            return
+                        self.workers.pop("step", None)
+                        self._dispatcher = asyncio.create_task(
+                            self.loop(self.step, interval), name="step"
+                        )
+                        self.tasks[self.tasks.index(old)] = self._dispatcher
+                        break
+                except Exception as exc:
+                    self.logger.error(
+                        "dispatch recovery deferred: %s", type(exc).__name__
+                    )
 
     async def metrics(self):
         sample = await asyncio.to_thread(monitor.read_usage, self.db.root)
@@ -128,6 +210,10 @@ class DeliveryService:
             return
 
     async def stop(self):
+        self._closing = True
+        if self._watcher:
+            self._watcher.cancel()
+            await asyncio.gather(self._watcher, return_exceptions=True)
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -157,7 +243,17 @@ class DeliveryService:
             # Include time queued behind a serialized account operation.
             self.workers[name] = (time.monotonic() + 240, failures)
             try:
-                busy = await fn()
+                if (
+                    self.store
+                    and not self.store.active()
+                    and fn not in (self.metrics, self.backup_tick)
+                    and not (fn == self.step and self._receipt_pending)
+                ):
+                    if self.web and self.web.since and fn == self.step:
+                        await self.store.disarm()
+                    busy = False
+                else:
+                    busy = await fn()
                 failures = 0
                 wait = 0.02 if busy else interval
             except Exception as exc:
@@ -212,6 +308,8 @@ class DeliveryService:
         if self.web and refresh and cookie == "":
             self.web.stopping.set()
         async with self.control:
+            if self._receipt_pending:
+                return
             if retry_ticket is not None and retry_ticket != self.connection.due:
                 return
             if not self.online and not refresh:
@@ -303,6 +401,10 @@ class DeliveryService:
         async with self.control:
             if not self.web or (enabled is not False and not self.online):
                 return False
+            if enabled and (
+                not self.dispatch_ready() or (self.store and not self.store.active())
+            ):
+                return False
             if enabled:
                 async with self.db.session() as s:
                     if not await s.scalar(
@@ -362,7 +464,7 @@ class DeliveryService:
             if coverage != "readonly" or progress.coverage not in {"stale", "gap"}:
                 progress.coverage = coverage
             await compare(s, rows, web.seller, web.since)
-            if coverage == "ok" and not web.stopping.is_set():
+            if coverage == "ok" and self.dispatch_ready() and not web.stopping.is_set():
                 for evt in web.events(rows, include_unmapped=True):
                     await self.ingest(s, evt)
             progress.last_ok = now
@@ -381,6 +483,8 @@ class DeliveryService:
         web.untracked_snapshot = snapshot
 
     async def poll(self):
+        if not self.dispatch_ready():
+            return
         if self.web:
             async with self.control:
                 if not self.online:
@@ -775,9 +879,23 @@ class DeliveryService:
                 record(s, reason, order=row.order_id, item=row.item_id)
                 await note(s, f"商品 {row.item_id} 规则、会话或订单核验未通过，未发货")
 
+    async def recover_receipt(self):
+        # Both locks are held. No send can still be running. Only repair local
+        # evidence, even if the original transaction committed before raising.
+        async with self.db.write() as s:
+            account = await s.get(Account, 1)
+            await self.db.recover_dispatch(s, account, disarm=True)
+            record(s, "dispatch.receipt_recovered")
+        self._receipt_pending = False
+        if self.web:
+            self.reason = "回执写入中断，已转只读，请核对订单"
+
     async def step(self):
         async with self.dispatch, self.control:
-            if not self.online:
+            if self._receipt_pending:
+                await self.recover_receipt()
+                return
+            if not self.online or (self.store and not self.store.active()):
                 return
             if not self.web:
                 claimed = await self.claim()
@@ -870,6 +988,25 @@ class DeliveryService:
             return {**result, "scanned": len(rows), "more": self.web.more}
 
     async def finish(self, claimed, version):
+        try:
+            return await self._finish(claimed, version)
+        except Exception as exc:
+            # Even persisting an error (pause/notice) can fail after sending.
+            # Never retry the platform write. The next step retries recovery
+            # before considering another order, even if the store is offline.
+            self._receipt_pending = True
+            if self.web:
+                self.web.stopping.set()
+                self.web.since = 0
+                self.web.baseline = set()
+            self.logger.error("receipt recovery required: %s", type(exc).__name__)
+            try:
+                await self.recover_receipt()
+            except Exception as retry:
+                self.logger.error("receipt recovery deferred: %s", type(retry).__name__)
+            return False
+
+    async def _finish(self, claimed, version):
         job, cookie, body = claimed
         state = "review"
         try:

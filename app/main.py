@@ -20,6 +20,7 @@ from sqlalchemy.orm import defer
 
 from . import acceptance, aftercare, analytics, backup_store
 from .config import Config
+from . import VERSION
 from .database import (
     Account,
     AutoReplyRule,
@@ -31,13 +32,15 @@ from .database import (
     OrderLog,
     ProductCost,
     ProductRule,
+    RecoveryBlock,
+    Withdrawal,
     SaleFact,
     ServiceCase,
     SyncState,
     record,
     stock,
 )
-from .delivery_service import DeliveryService
+from .delivery_service import DeliveryService, note
 from .diagnostics import analyze, policies
 from .goofish_client import GoofishClient
 from .notifier import Channel, notify, target
@@ -107,6 +110,15 @@ class Cards(Input):
     lines: str = Field(min_length=1, max_length=1024000)
 
 
+class Withdraw(Input):
+    action: Literal["manual", "void"]
+    item_id: Identifier
+    sku_id: Sku = ""
+    card_id: int | None = Field(default=None, strict=True, ge=1, le=2**63 - 1)
+    code: str = Field(default="", max_length=512, repr=False)
+    order_id: Identifier | None = None
+
+
 class Reply(Input):
     id: int | None = Field(default=None, ge=1)
     match: Literal["exact", "contains"]
@@ -147,11 +159,11 @@ class Resolve(OrderRef):
     action: Literal["confirm", "bind"]
 
 
-def create_app(config=None, client=None, workers=True):
+def create_app(config=None, client=None, workers=True, store=None):
     @asynccontextmanager
     async def lifespan(app):
         cfg = config or Config.load()
-        app.state.access = Access(cfg.admin_token)
+        app.state.access = store or Access(cfg.admin_token)
         db = Database(cfg)
         service = None
         try:
@@ -165,6 +177,15 @@ def create_app(config=None, client=None, workers=True):
             )
             service = DeliveryService(db, adapter)
             app.state.service = service
+            if store:
+                if not cfg.data_key or bool(store.seller) != cfg.direct or cfg.gateway:
+                    raise RuntimeError("席位配置不一致")
+                store.worker = service
+                service.store = store
+                if service.web:
+                    service.web.store = store
+                    # Never resume previously armed delivery on a cloud restart.
+                    await service.web.toggle(False)
             if workers:
                 await service.start()
             else:
@@ -177,6 +198,8 @@ def create_app(config=None, client=None, workers=True):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    if store:
+        store.routes(app)
     app.add_middleware(ApiGuard)
 
     @app.middleware("http")
@@ -215,11 +238,13 @@ def create_app(config=None, client=None, workers=True):
 
     @app.get("/healthz")
     async def health():
-        if any(not x["healthy"] for x in app.state.service.worker_status()):
+        if not app.state.service.dispatch_ready() or any(
+            not x["healthy"] for x in app.state.service.worker_status()
+        ):
             raise HTTPException(503, "后台任务延迟或停止")
         async with app.state.service.db.session() as s:
             await s.execute(select(1))
-        return {"ok": True}
+        return {"ok": True, "version": VERSION}
 
     def auth(request: Request):
         if not hasattr(request.state, "master"):
@@ -231,6 +256,8 @@ def create_app(config=None, client=None, workers=True):
 
     @api.post("/session")
     async def start_session(request: Request, svc=service_dep):
+        if store:
+            raise HTTPException(403, "请从内测入口登录")
         require_master(request)
         return {"token": app.state.access.issue(), "expires_in": SESSION_TTL}
 
@@ -336,8 +363,10 @@ def create_app(config=None, client=None, workers=True):
                 ),
                 "mock": svc.db.config.mock,
                 "web": svc.web.summary if svc.web else None,
-                "online": svc.online,
-                "reason": svc.reason,
+                "online": svc.online and svc.dispatch_ready(),
+                "reason": svc.reason
+                if svc.dispatch_ready()
+                else "发货任务异常，正在尝试恢复，请稍后刷新",
                 "today": today,
                 "pending": pending,
                 "stock": sum(counts.values()),
@@ -671,7 +700,7 @@ def create_app(config=None, client=None, workers=True):
         web = svc.web
         return {
             "direct": bool(web),
-            "online": svc.online,
+            "online": svc.online and svc.dispatch_ready(),
             "runtime": svc.monitor.view(),
             "snapshot": web.diagnostic if web else None,
             "trace": list(reversed(web.api.trace)) if web else [],
@@ -879,8 +908,10 @@ def create_app(config=None, client=None, workers=True):
         svc=service_dep,
     ):
         async with svc.db.session() as s:
-            rows = await s.scalars(
+            rows = await s.execute(
                 card_query(item_id, status, sku_id)
+                .outerjoin(Withdrawal, Withdrawal.card_id == CardKey.id)
+                .add_columns(Withdrawal)
                 .options(defer(CardKey.secret))
                 .offset(offset)
                 .limit(limit)
@@ -888,20 +919,100 @@ def create_app(config=None, client=None, workers=True):
             return [
                 {
                     "id": c.id,
-                    "status": "blocked"
+                    "status": entry.action
+                    if entry
+                    else "blocked"
                     if c.quarantine == 2
                     else "quarantine"
                     if c.quarantine
                     else c.status,
                     "slot": c.slot,
-                    "order_id": c.order_id,
+                    "order_id": entry.order_id if entry else c.order_id,
                     "buyer_id": "•••" + c.buyer_id[-4:]
                     if c.buyer_id and len(c.buyer_id) > 4
                     else ("•••" if c.buyer_id else None),
-                    "used_at": c.used_at,
+                    "used_at": entry.at if entry else c.used_at,
                 }
-                for c in rows
+                for c, entry in rows
             ]
+
+    @api.post("/cards/withdraw")
+    async def withdraw(data: Withdraw, request: Request, svc=service_dep):
+        """Lock out one card and its manual order before returning any plaintext."""
+        require_master(request)
+        manual = data.action == "manual"
+        if bool(data.card_id) == bool(data.code) or manual != bool(data.order_id):
+            raise HTTPException(
+                422, "请选择一张卡密。手工出库须提供订单号，作废不填订单号"
+            )
+        if (
+            manual
+            and svc.web
+            and (
+                not data.order_id.isdigit()
+                or data.order_id.startswith("0")
+                or len(data.order_id) > 40
+            )
+        ):
+            raise HTTPException(422, "请填写完整的闲鱼数字订单号")
+        async with svc.control, svc.db.write() as s:
+            card = await s.scalar(
+                select(CardKey).where(
+                    CardKey.item_id == data.item_id,
+                    CardKey.sku_id == data.sku_id,
+                    CardKey.id == data.card_id
+                    if data.card_id
+                    else CardKey.fingerprint == svc.db.fingerprint(data.code),
+                )
+            )
+            if not card:
+                raise HTTPException(404, "当前商品或规格下未找到该卡密")
+            previous = await s.get(Withdrawal, card.id)
+            if previous:
+                if (previous.action, previous.order_id) != (data.action, data.order_id):
+                    raise HTTPException(409, "该卡密已经出库或作废")
+            else:
+                if card.status != "unused" or card.quarantine:
+                    raise HTTPException(409, "卡密已被占用或隔离，请刷新库存")
+                if manual:
+                    key = data.order_id
+                    if await s.get(RecoveryBlock, ("order", key)) or await s.get(
+                        OrderLog, key
+                    ):
+                        raise HTTPException(
+                            409, "此订单已有记录，请先核对原订单，禁止重复出库"
+                        )
+                    s.add(RecoveryBlock(kind="order", value=key))
+                # Level 2 cannot be released by offline restore. Carry the block
+                # across rollback to a snapshot taken before this withdrawal.
+                card.quarantine = 2
+                s.add(RecoveryBlock(kind="card", value=card.fingerprint))
+                s.add(
+                    Withdrawal(
+                        card_id=card.id, action=data.action, order_id=data.order_id
+                    )
+                )
+                record(
+                    s,
+                    "cards." + data.action,
+                    order=data.order_id,
+                    item=card.item_id,
+                    count=1,
+                )
+                await s.flush()
+                rule = await s.get(ProductRule, (card.item_id, card.sku_id))
+                left = await stock(s, card.item_id, card.sku_id)
+                if rule and left < rule.threshold and not rule.low:
+                    rule.low = True
+                    await note(s, f"库存不足 · 商品 {card.item_id} 剩 {left} 张")
+            result = {
+                "card_id": card.id,
+                "duplicate": bool(previous),
+                "action": data.action,
+            }
+            if manual:
+                result["code"] = svc.db.open(card.secret)
+        return result
 
     def parse_cards(data):
         lines = [
@@ -1019,6 +1130,8 @@ def create_app(config=None, client=None, workers=True):
 
     @api.put("/settings")
     async def settings(data: Settings, svc=service_dep):
+        if store and data.channel != "off":
+            raise HTTPException(403, "内测仅支持站内通知")
         if data.delay_min > data.delay_max:
             raise HTTPException(422, "最小延时不能大于最大延时")
         async with svc.notification_lock, svc.db.write() as s:
@@ -1077,6 +1190,8 @@ def create_app(config=None, client=None, workers=True):
 
     @api.post("/account")
     async def login(data: Login, svc=service_dep):
+        if store and svc.db.config.mock and data.cookie:
+            raise HTTPException(403, "模拟环境禁止提交凭据")
         if data.cookie and ("\n" in data.cookie or "\r" in data.cookie):
             raise HTTPException(422, "Cookie 应为单行")
         await svc.probe(refresh=True, cookie=data.cookie)
@@ -1119,6 +1234,8 @@ def create_app(config=None, client=None, workers=True):
     async def simulate(data: Event, svc=service_dep):
         if not svc.db.config.mock:
             raise HTTPException(404)
+        if not svc.dispatch_ready():
+            raise HTTPException(503, "发货任务正在恢复，请稍后核对订单")
         if not svc.online:
             raise HTTPException(409, "当前已暂停，请先恢复心跳")
         return {"result": await svc.submit(data)}
@@ -1133,6 +1250,3 @@ def create_app(config=None, client=None, workers=True):
     app.include_router(api)
     app.mount("/web", StaticFiles(directory=WEB), name="web")
     return app
-
-
-app = create_app()

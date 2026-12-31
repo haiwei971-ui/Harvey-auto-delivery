@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" type="image/png" sizes="96x96" href="/web/harvey-h-v1.png" />
+    <title>Harvey Cloud · 运营中心</title>
+    <link rel="stylesheet" href="/web/ops.css?brand=f92c5692" />
+    <script defer src="/web/ops.js"></script>
+  </head>
+  <body>
+    <header>
+      <div>
+        <b><span class="harveyGlyph" aria-hidden="true"></span>Harvey Cloud</b>
+        <span>内测版 &nbsp; 0.2.1</span><button id="out" hidden>退出</button>
+      </div>
+    </header>
+    <main>
+      <form id="access">
+        <small>运营人员专用</small>
+        <h1>登录运营中心</h1>
+        <p>使用内测部署时生成的运营密钥。此入口仅用于管理客户席位。</p>
+        <label
+          >运营密钥<input
+            id="secret"
+            type="password"
+            autocomplete="current-password"
+            required
+            maxlength="128"
+        /></label>
+        <button class="green">进入运营中心</button>
+      </form>
+      <section id="panel" hidden>
+        <div class="title">
+          <div>
+            <small>HARVEY CLOUD &nbsp; / &nbsp; 内测运营</small>
+            <h1>客户工作区</h1>
+          </div>
+          <button id="reload">刷新状态</button>
+        </div>
+        <div class="stats">
+          <div><span>已分配席位</span><b id="allocated"></b></div>
+          <div><span>已激活</span><b id="active"></b></div>
+          <div><span>实单发货开启</span><b id="armed"></b></div>
+          <div><span>需要关注</span><b id="issues"></b></div>
+        </div>
+        <div class="panel">
+          <div class="line">
+            <h2>席位管理</h2>
+            <span id="updated"></span>
+          </div>
+          <p>
+            每位客户独享一个工作区。首次邀请开通 30 天，邀请码最长有效 24 小时，且不晚于席位到期时间。时间按北京时区显示。
+          </p>
+          <div id="stores"></div>
+        </div>
+        <div class="panel">
+          <h2>近期操作</h2>
+          <ol id="events"></ol>
+        </div>
+      </section>
+      <div id="error" hidden role="alert"></div>
+      <dialog id="dialog">
+        <form id="action">
+          <h2 id="title"></h2>
+          <p id="text"></p>
+          <label id="labelRow"
+            >客户备注<input
+              id="label"
+              maxlength="30"
+              placeholder="例如 一店 · 数码产品"
+              autocomplete="off"
+          /></label>
+          <div class="buttons">
+            <button type="button" id="cancel">取消</button
+            ><button class="green" id="submit">确认</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="issued">
+        <h2>邀请已生成</h2>
+        <p>请通过私密渠道交给对应客户。关闭后无法再次查看。</p>
+        <pre id="code"></pre>
+        <div class="buttons">
+          <button id="copy">复制邀请</button
+          ><button id="done" class="green">已保存</button>
+        </div>
+      </dialog>
+    </main>
+  </body>
+</html>

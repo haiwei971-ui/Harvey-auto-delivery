@@ -45,10 +45,14 @@ const statuses = {
   duplicate: "重复事件，已忽略",
   conflict: "事件信息冲突，已拦截",
   blocked: "已发禁用",
+  manual: "手工出库",
+  void: "已作废",
   quarantine: "已隔离",
   used: "已绑定",
   unused: "未使用",
 };
+let workspace = "",
+  activating = false;
 let token = "",
   state = null,
   view = "home",
@@ -81,11 +85,17 @@ async function api(
   download = false,
   credential = token,
 ) {
+  let proof = "";
+  if (credential !== token) {
+    proof = (await accountRequest("confirm", { password: credential })).proof;
+  }
   const response = await fetch("/api/" + path, {
     method,
     cache: "no-store",
     headers: {
-      Authorization: "Bearer " + credential,
+      Authorization: "Bearer " + token,
+      "X-Workspace": workspace,
+      ...(proof ? { "X-Confirm": proof } : {}),
       "Content-Type": "application/json",
     },
     body: payload === undefined ? undefined : JSON.stringify(payload),
@@ -550,10 +560,14 @@ bind("batchCheck", async () => {
   }
 });
 const actionNames = {
+  "dispatch.receipt_recovered": "已恢复回执记录，请核对订单",
+  "cards.manual": "手工出库",
+  "cards.void": "卡密作废",
   "web.interrupted": "发货中断，已转只读",
   "network.lost": "网络中断",
   "network.restored": "连接已恢复",
   "sync.gap": "订单窗口未衔接",
+  "dispatch.recovered": "发货任务已恢复",
   "sync.stale": "同步时间异常或过久",
   "check.batch": "批量只读对账",
   "check.single": "单笔只读核对",
@@ -813,10 +827,56 @@ async function refresh(full = false) {
     if (view === "operations") await operations();
   }
 }
+async function accountRequest(route, payload) {
+  const res = await fetch("/cloud/" + route, {
+    method: "POST",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Workspace": workspace,
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || "服务暂不可用");
+  return data;
+}
+bind("switchAccess", () => {
+  activating = !activating;
+  for (const id of ["inviteField", "repeatField"]) show(id, activating);
+  for (const key of ["repeat", "invitation", "token"])
+    field("auth", key).value = "";
+  for (const key of ["repeat", "invitation"])
+    field("auth", key).required = activating;
+  field("auth", "token").autocomplete = activating
+    ? "new-password"
+    : "current-password";
+  text("welcome", activating ? "激活工作区" : "登录工作区");
+  text("pwdLabel", activating ? "设置密码" : "登录密码");
+  text("enter", activating ? "激活并登录" : "进入工作台");
+  text(
+    "switchAccess",
+    activating ? "已有账号？返回登录" : "首次使用或重置密码？用邀请码激活",
+  );
+  text(
+    "accessHint",
+    activating
+      ? "邀请码仅用一次，最长有效 24 小时，随席位到期失效。"
+      : "请输入运营人员分配的编号和你的密码。",
+  );
+});
 form("auth", async () => {
-  const admin = value("auth", "token");
+  workspace = value("auth", "slot").toUpperCase();
+  const password = field("auth", "token").value;
+  if (activating && password !== field("auth", "repeat").value)
+    throw new Error("两次输入密码不一致");
+  const session = await accountRequest("login", {
+    password,
+    invitation: activating ? value("auth", "invitation") : "",
+  });
   $("auth").reset();
-  const session = await api("session", "POST", undefined, false, admin);
+  text("workID", session.slot + " · 内测至 " + fmt(session.until).slice(0, 5));
   token = session.token;
   clearTimeout(expireTimer);
   expireTimer = setTimeout(() => location.reload(), session.expires_in * 1000);
@@ -1334,6 +1394,10 @@ async function cards() {
         c.order_id,
         c.buyer_id,
         fmt(c.used_at),
+        c.status === "unused" || c.status === "manual"
+          ? button(c.status === "manual" ? "核对出库" : "出库或作废",
+              () => withdraw(item, c))
+          : "—",
       ]),
     "没有匹配的记录",
   );
@@ -1342,6 +1406,7 @@ async function cards() {
   $("import").disabled = !state.products.some(
     (p) => ref(p) === item && p.mode === "card",
   );
+  $("byCode").disabled = !item;
   $("download").disabled = $("filter").value === "quarantine" || !rows.length;
 }
 for (const id of ["pool", "filter"])
@@ -1427,6 +1492,58 @@ form("addCards", async () => {
   $("filter").value = "all";
   await refresh(true);
   toast("已导入 " + res.added + " 条，跳过重复 " + res.duplicates + " 条");
+});
+let withdrawal;
+function withdrawalMode() {
+  const manual = value("withdrawForm", "action") === "manual";
+  show("withdrawOrderLine", manual);
+  field("withdrawForm", "order_id").required = manual;
+  text("withdrawHint", withdrawal?.review
+    ? "只核对已出库的卡密，不再扣减库存。"
+    : manual
+      ? "仅限一单一码。验证后永久移出自动库存并显示卡密，不会向平台发送消息。"
+      : "作废后无法恢复、导出或重新导入这张卡密。");
+}
+function withdraw(item, card = {}) {
+  if (!item) return;
+  withdrawal = { item, id: card.id, review: card.status === "manual" };
+  $("withdrawForm").reset();
+  text("withdrawTarget", "商品 " + itemLabel(parts(item)) + (card.id ? " · #" + card.id : ""));
+  show("withdrawCodeLine", !card.id);
+  field("withdrawForm", "code").required = !card.id;
+  field("withdrawForm", "order_id").value = card.order_id || "";
+  field("withdrawForm", "order_id").readOnly = withdrawal.review;
+  field("withdrawForm", "action").disabled = withdrawal.review;
+  withdrawalMode();
+  $("withdrawModal").showModal();
+}
+bind("byCode", () => withdraw($("pool").value));
+bind(field("withdrawForm", "action"), withdrawalMode, "change");
+$("withdrawModal").addEventListener("close", () => $("withdrawForm").reset());
+$("withdrawReceipt").addEventListener("close", () => {
+  $("receiptCode").value = "";
+  text("receiptHint", "");
+});
+form("withdrawForm", async () => {
+  const { item, id, review } = withdrawal;
+  const action = value("withdrawForm", "action");
+  const payload = { ...parts(item), action };
+  if (id) payload.card_id = id;
+  else payload.code = value("withdrawForm", "code");
+  if (action === "manual") payload.order_id = value("withdrawForm", "order_id");
+  $("withdrawModal").close();
+  const reason = review ? "核对原出库记录" : action === "manual" ? "确认手工出库" : "确认永久作废";
+  const auth = await verifyAdmin(reason + " · 商品 " + item +
+    (id ? " · #" + id : " · 按完整卡密匹配") + (payload.order_id ? " · 订单 " + payload.order_id : ""));
+  if (!auth) return;
+  const result = await api("cards/withdraw", "POST", payload, false, auth);
+  if (result.action === "manual") {
+    text("receiptHint", (result.duplicate ? "此前已出库，请勿重复交付" : "已出库") +
+      " · #" + result.card_id + " · 订单 " + payload.order_id);
+    $("receiptCode").value = result.code;
+    $("withdrawReceipt").showModal();
+  } else toast(result.duplicate ? "此前已作废" : "卡密已永久作废");
+  await refresh(true);
 });
 bind("download", async () => {
   const params = cardParams(),
@@ -1813,7 +1930,7 @@ async function fileAction(file, action) {
     (download ? "下载加密快照" : "校验快照") +
       " · " +
       fmt(file.at) +
-      "。原始密钥需单独保管。",
+      "。恢复须由运营人员使用对应密钥操作。",
   );
   if (!master) return;
   const r = await api(
@@ -1857,7 +1974,7 @@ async function backups() {
     "recoveryPath",
     "快照目录为数据卷下的 " +
       b.mode +
-      "/backups/。完整步骤请查看项目 docs/recovery.md。",
+      "/backups/。请联系运营人员按 Cloud 运维手册中的单席位流程恢复。",
   );
   const files = showAllFiles ? b.files : b.files.slice(0, 5);
   $("backupList").replaceChildren(
@@ -1886,7 +2003,7 @@ bind("inspect", async () => {
 });
 bind("backupNow", async () => {
   const master = await verifyAdmin(
-    "备份当前数据库。下载后请把加密文件与原密钥分开保存。",
+    "备份当前数据库。请妥善保管下载的加密文件，恢复时联系运营人员。",
   );
   if (!master) return;
   await api("backups", "POST", undefined, false, master);
