@@ -19,7 +19,7 @@ GitHub Actions 的每个任务都从主分支、功能分支或拉取请求的�
 set -euo pipefail
 python3.12 -I cloud/build.py
 tmp=$(mktemp -d)
-unzip -q Harvey-Cloud-0.2.2-beta.3.zip -d "$tmp/cloud"
+unzip -q Harvey-Cloud-0.2.2-beta.4.zip -d "$tmp/cloud"
 cmp cloud/SHA256SUMS "$tmp/cloud/SHA256SUMS"
 cd "$tmp/cloud"
 sha256sum --strict -c SHA256SUMS
