@@ -9,6 +9,7 @@
 !web/harvey-f92c5692.webp
 !web/harvey-h-v1.png
 !LICENSE
+!deploy/healthcheck.sh
 
 **/__pycache__/
 **/*.pyc
