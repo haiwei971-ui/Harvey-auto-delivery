@@ -1,4 +1,4 @@
-name: Isolated two-vCPU Docker verification
+name: Beta 6 isolated recovery and load
 on:
   push:
     branches: [lab-022-beta6-0101]
@@ -254,6 +254,12 @@ jobs:
               print('HC6 portal retries',data.count('retry=True'),'transport failures',data.count('retry=False'),'upstream 503',data.count('upstream=503'),'portal concurrency warnings',data.count('Exceeded concurrency limit'))
               assert 'retry=False' not in data and 'upstream=503' not in data and 'Exceeded concurrency limit' not in data
           LOAD
+      - name: Boot two guests and transfer only synthetic material
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          os=noble-server-cloudimg-amd64.img
           cat >payload/guest.sh <<'GUEST'
           #!/bin/bash
           set -euo pipefail
@@ -523,4 +529,56 @@ jobs:
           except RuntimeError:pass
           else:raise RuntimeError('repeat allowed')
           print('::notice::'+sys.argv[2]+' actual upgrade, rollback and repeat refusal passed')
+          PY
+
+  edge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise operations manual's login rule with dummy responses
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          sudo apt-get -qq update
+          apt-get download nginx >/dev/null
+          dpkg-deb -x nginx_*.deb nginx-package
+          python3 - <<'PY'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from threading import Thread
+          from pathlib import Path
+          from subprocess import run, Popen
+          import http.client as client,time
+          class Dummy(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.send_response(204)
+                  self.end_headers()
+              def log_message(self,*a):pass
+          with HTTPServer(('127.0.0.1',18721),Dummy) as svc:
+              Thread(target=svc.serve_forever,daemon=True).start()
+              text=Path('docs/operations.md').read_text().split('## 公网登录保护')[1].split('```nginx')[1].split('```')[0]
+              config=text.replace("location = /cloud/login","server { listen 127.0.0.1:18922; location / { proxy_pass http://127.0.0.1:18721; } location = /cloud/login")
+              Path("edge.conf").write_text("daemon off; pid nginx.pid; error_log stderr; events {} http { access_log off; client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fast; uwsgi_temp_path uwsgi; scgi_temp_path scgi; "+config+" } }")
+              args=['nginx-package/usr/sbin/nginx','-p',str(Path.cwd())+'/', '-c','edge.conf','-e','stderr']
+              run([*args,'-t'],check=True)
+              with Popen(args) as proc:
+                  try:
+                      time.sleep(1)
+                      def check(path,ip='127.0.0.1'):
+                          c=client.HTTPConnection('127.0.0.1',18922,timeout=3,source_address=(ip,0))
+                          c.request('POST',path,b'')
+                          v=c.getresponse().status
+                          c.close()
+                          return v
+                      statuses=[check('/cloud/login') for _ in range(5)]
+                      assert statuses==[204]*4+[429],statuses
+                      assert check('/cloud/login','127.0.0.2')==204
+                      assert check('/cloud/confirm')==204
+                      assert check('/api/account/automatic/false')==204
+                      print('::notice::One shared IP limited as expected, second IP, confirmation and emergency stop unaffected. Loopback only.')
+                  finally:
+                      proc.terminate()
+                      svc.shutdown()
           PY
