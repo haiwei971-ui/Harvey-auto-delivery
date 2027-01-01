@@ -160,6 +160,8 @@ mkdir -m 700 -p /root/offhost-stage
 sh /opt/harvey-cloud-020/cloud.sh export-bundle /root/offhost-stage
 ```
 
+beta.5 的席位和运营快照容器不再等候标准输入关闭。只有组装和校验时，工具才通过标准输入向容器传递口令。导出过程中若超时，请先检查可用磁盘和容器状态，保留上一次已验证的备份。只有看到离线恢复演练通过，才能把本次导出视为可用。
+
 命令会提示输入至少 16 位的保护口令（不回显），在 `/root/offhost-stage` 生成两个分离文件：`harvey-offhost-*.zip`（含 5 个席位的最新加密数据库快照、AEAD 加密的席位授权与实单映射元数据及 `SHA256SUMS`，**不含任何 `HC_DATA_KEY` 或运营密钥**）与 `harvey-keys-*.hck`（使用 `scrypt` + AES-256-GCM 独立封装的密钥包），并自动在无网络临时环境中完成一次离线解密与 `backup_store.check` 恢复演练。请将这两个文件分别下载到两处不同的异机存储后，删除 VPS 上的导出暂存文件。异机演练可随时运行：
 
 ```bash
