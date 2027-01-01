@@ -94,7 +94,7 @@ async def restore(db, name):
             await stage.stop()
         prior = None
         if path.exists():
-            store.create(db, "rollback")
+            store.create(db, "rollback", protect=name)
             with closing(sqlite3.connect(path)) as old:
                 checkpoint(old)
             prior = path
