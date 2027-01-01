@@ -9,9 +9,10 @@ RUN pip install --only-binary=:all: --no-cache-dir --disable-pip-version-check -
 COPY app/ app/
 COPY web/ web/
 COPY LICENSE deploy/healthcheck.sh ./
-RUN chmod -R a+rX /srv/app /srv/web /srv/LICENSE /srv/healthcheck.sh
+# Cache imports once in the image. Runtime filesystems stay read-only.
+RUN python -E -c "import app.edge, app.worker, uvicorn.protocols.http.h11_impl" && chmod -R a+rX /srv/app /srv/web /srv/LICENSE /srv/healthcheck.sh
 USER harvey
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=8s --start-period=45s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=8s --start-period=300s --start-interval=10s --retries=3 \
     CMD ["/bin/bash","--noprofile","--norc","-p","/srv/healthcheck.sh"]
 CMD ["uvicorn","app.edge:portal","--factory","--host","0.0.0.0","--port","8000","--no-access-log"]
