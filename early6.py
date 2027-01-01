@@ -74,7 +74,7 @@ def fleet():
 
 
 def unit(name):
-    keys = 'LoadState,ActiveState,SubState,Result,Triggers,InvocationID,MainPID,Job'
+    keys = 'LoadState,ActiveState,SubState,Result,Triggers,InvocationID,MainPID,ControlPID,Job'
     p = sp.run(['systemctl','show','--no-pager','-p',keys,name],
                text=True, stdout=sp.PIPE,timeout=20)
     s = dict(x.split('=',1) for x in p.stdout.splitlines() if '=' in x)
@@ -84,10 +84,17 @@ def unit(name):
 
 
 def quiet(name):
-    state = unit(name)
-    need(state.get('LoadState') in ('loaded', 'not-found') and state.get('ActiveState') == 'inactive'
-         and state.get('SubState') == 'dead' and state.get('MainPID', '0') == '0'
-         and state.get('Job', '') in ('', '0'), 'not idle: ' + name)
+    for _ in range(10):
+        state = unit(name)
+        pair = (state.get('ActiveState'), state.get('SubState'))
+        # A cancelled "docker wait" client can convert SIGTERM to a nonzero exit.
+        # Only the explicitly stopped original controller can have this result.
+        terminal = pair == ('inactive','dead') or (name == controller and pair == ('failed','failed'))
+        if state.get('LoadState') in ('loaded','not-found') and terminal and all(
+                state.get(key,'0') in ('','0') for key in ('MainPID','ControlPID','Job')):
+            return
+        time.sleep(0.3)
+    raise RuntimeError('not idle: ' + name + ' ' + str(state))
 
 
 def scheduled():
@@ -189,6 +196,8 @@ def retire(w, ids):
     need(unit(controller)['InvocationID'] == ids[-2], 'controller changed')
     out('systemctl', 'stop', controller)
     stopped()
+    write('controller-stop.json', unit(controller))
+    say('PREVIOUS_SCHEDULES_STOPPED')
     need(old_watch() == w, 'watch changed')
     out('docker', 'stop', '--time', '15', w[0])
     row, = inspect(WATCH)
