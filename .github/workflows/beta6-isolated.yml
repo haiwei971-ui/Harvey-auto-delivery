@@ -1,593 +1,66 @@
-name: Beta 6 isolated recovery and load
+name: Beta 6 verify merge tree and archive
 on:
   push:
     branches: [lab-022-beta6-0101]
 permissions:
   contents: read
 jobs:
-  vps:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 27
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c72194351a1d5dc6f3f407ac84cbc2381cc10bf9
+          ref: refs/heads/feat/cloud-0.2.2
           persist-credentials: false
-      - name: Test pinned build in isolated Ubuntu with no guest NIC
+      - name: Compare the merged source and package with the tested candidate
         shell: bash
         run: |
           set -euo pipefail
-          test "${{ runner.environment }}" = github-hosted
-          test -c /dev/kvm
-          echo "::notice::Tested source tree $(git rev-parse HEAD^{tree})"
-          sudo apt-get -qq update
-          sudo apt-get -yqq --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils genisoimage >/dev/null
+          echo "::notice::commit $(git rev-parse HEAD) tree $(git rev-parse HEAD^{tree})"
+          test "$(git rev-parse HEAD)" = "2e65b4e1f03aca29bd55cae21d39588e1534cd5e"
+          test "$(git rev-parse HEAD^{tree})" = "79893a7c230b5f5aafb21017290803a9eb2daa1f"
+          test "$(git ls-files | wc -l)" = 90
+          test ! -e .github/workflows/beta6-isolated.yml
           python3 -I cloud/build.py
           zip=Harvey-Cloud-0.2.2-beta.6.zip
-          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $zip"|sha256sum -c -
-          mkdir -p payload/target payload/nettools
-          cp "$zip" payload/target/
-          touch payload/HARVEY_ISOLATED_GUEST
-          unzip -q "$zip" -d workload
-          (cd workload && sha256sum --strict -c SHA256SUMS >/dev/null)
-          test ! -e /opt/harvey-cloud-020
-          sudo python3 -I -B "$zip" prepare-restore
-          docker run --rm --read-only --network none --cap-drop ALL harveycloud-beta:0.2.2 python -I -c "assert open('/srv/requirements.txt').read()"
-          echo "::notice::Built from private prepare-restore context, manifest readable by runtime user"
-          docker save -o payload/image.tar harveycloud-beta:0.2.2
-          base=https://cloud-images.ubuntu.com/noble/current
-          curl -fsSL --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
-          os=noble-server-cloudimg-amd64.img
-          curl -fsSL --retry 3 "$base/$os" -o "$os"
-          grep ' \*noble-server-cloudimg-amd64.img$' SHA256SUMS | sha256sum -c -
-          qemu-img resize "$os" 45G
-          curl -fsSL --retry 3 https://download.docker.com/linux/static/stable/x86_64/docker-29.10.0.tgz -o engine.tgz
-          curl -fsSL --retry 3 https://download.docker.com/linux/debian/dists/trixie/pool/stable/amd64/docker-compose-plugin_5.8.0-1~debian.13~trixie_amd64.deb -o compose.deb
-          echo '7c1ebadc65c716cdc6d35fc78759ed0e4317debf43c21dd12f066f2006999def  engine.tgz'|sha256sum -c -
-          echo '6c8608b64841dc00d0da20788ebdfbfe9bbc8fbad744a921781fbdf46af822f2  compose.deb'|sha256sum -c -
-          tar -xzf engine.tgz -C payload
-          dpkg-deb -x compose.deb compose
-          cp compose/usr/libexec/docker/cli-plugins/docker-compose payload/
-          ( mkdir packages;cd packages;apt-get download iptables libip4tc2 libip6tc2 libxtables12 libnfnetlink0 libnetfilter-conntrack3 libmnl0 libnftnl11 >/dev/null
-          for p in *.deb;do dpkg-deb -x "$p" ../payload/nettools;done )
-          cat >payload/load-kvm.py <<'LOAD'
-          import hashlib, json, os, secrets, sqlite3, subprocess, sys, time
-          import urllib.request as net
-          from pathlib import Path
-          from concurrent.futures import ThreadPoolExecutor
-          from contextlib import closing
-          from tempfile import TemporaryDirectory
-          from unittest.mock import patch
-
-          root = Path('/opt/harvey-cloud-020')
-          new = Path('target/Harvey-Cloud-0.2.2-beta.6.zip').resolve()
-          assert Path('/mnt/HARVEY_ISOLATED_GUEST').is_file() and len(os.sched_getaffinity(0))==2
-          upgrade = False
-          assert hashlib.sha256(new.read_bytes()).hexdigest() == '874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d'
-          assert not (root/'.hc/live.json').exists()
-          cfg = {p:p.read_bytes() for p in (root/'.hc').glob('*.env')}
-          assert len(cfg) == 6
-          key = dict(line.split('=',1) for line in (root/'.hc/ops.env').read_text().splitlines())['HC_OPERATOR']
-          slots = [f'HC0{i}' for i in range(1,6)]
-          names = ['harveycloud020-'+s.lower()+'-1' for s in slots+['portal','ops']]
-          passwords = {s:secrets.token_hex(24) for s in slots}
-          headers = {}
-          def dc(*a):
-              return subprocess.check_output(['docker',*a], text=True).strip()
-          def verify(modern):
-              fleet = json.loads(dc('inspect', *names))
-              assert len(fleet) == 7
-              for i,r in enumerate(fleet):
-                  state = r['State']
-                  assert state['Health']['Status']=='healthy' and not r['RestartCount'] and not state['OOMKilled']
-                  assert r['Image']==(root/'.hc/image').read_text().strip()
-                  assert r['HostConfig']['NanoCpus']==(200000000 if i==6 else 180000000)
-                  assert r['HostConfig']['Memory']==[176,176,176,176,176,128,112][i]*1024**2
-                  mounts = [(m['Type'],m.get('Name'),m['RW']) for m in r['Mounts'] if m['Destination']=='/data']
-                  vol = 'store'+str(i+1) if i<5 else 'ops' if modern and i==6 else ''
-                  assert mounts==([('volume','harveycloud020_'+vol,True)] if vol else [])
-              assert all(p.read_bytes()==b for p,b in cfg.items())
-              if modern:
-                  assert (root/'.hc/build').read_text().strip()=='0.2.2-beta.6'
-              return fleet
-          def audit(expected):
-              for i in range(1,6):
-                  path = dc('volume','inspect','-f','{{.Mountpoint}}','harveycloud020_store'+str(i))
-                  with closing(sqlite3.connect('file:'+path+'/mock/store.db?mode=ro',uri=True)) as db:
-                      assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
-                      assert db.execute('SELECT status,attempts,count(*) FROM jobs GROUP BY status,attempts').fetchall()==[('sent',1,expected)]
-                      assert db.execute("SELECT count(*),count(distinct order_id) FROM cards WHERE status='used'").fetchone()==(expected,expected)
-          def req(port,path,h,body=None,method=None):
-              r=net.Request('http://127.0.0.1:'+str(port)+path, headers={'Content-Type':'application/json',**h},
-                            data=None if body is None else json.dumps(body).encode(),method=method)
-              with net.build_opener(net.ProxyHandler({})).open(r,timeout=12) as v:
-                  assert v.status==200
-                  return json.load(v)
-          def auth(tok):
-              return {'Authorization':'Bearer '+tok}
-          def login(s,invite=''):
-              h={'X-Workspace':s}
-              r=req(18721,'/cloud/login',h,dict(password=passwords[s],invitation=invite))
-              assert r['mock']
-              headers[s]={**h,**auth(r['token'])}
-          def activate(s):
-              code=req(18722,'/operator/stores/'+s,admin,dict(action='invite',label='fixture-'+s))['invitation']
-              login(s,code)
-              req(18721,'/api/settings',headers[s],dict(delay_min=0,delay_max=0,interval=0.1,channel='off'),'PUT')
-              if not upgrade:
-                  rows='\n'.join(f'{s}-test-{n}' for n in range(100))
-                  assert req(18721,'/api/cards',headers[s],dict(item_id='demo-card',lines=rows))['added']==100
-          def paid(s,n):
-              e=dict(kind='paid',order_id=f'shared-{n}',buyer_id='synthetic',item_id='demo-card',quantity=1)
-              start=time.monotonic()
-              try: return req(18721,'/api/mock/event',headers[s],e)['result']
-              finally: samples.append(time.monotonic()-start)
-          def batch(n):
-              fs=[pool.submit(paid,s,n) for s in slots*2]
-              result=[f.result() for f in fs]
-              for i in range(5):
-                  assert sorted([result[i],result[i+5]])==['duplicate','queued']
-          def done(stock):
-              for _ in range(40):
-                  samples=[req(18721,'/api/dashboard',headers[s]) for s in slots]
-                  if all(x['mock'] and x['stock']==stock and x['jobs'] and all(j['status']=='sent' for j in x['jobs']) for x in samples):
-                      return
-                  time.sleep(1)
-              raise RuntimeError('pending orders')
-          def run(pkg,action):
-              subprocess.run([sys.executable,'-I',str(pkg),action],check=True)
-          def export():
-              tbase=time.monotonic()
-              print('HC6 Export started',flush=True)
-              finished=threading.Event()
-              def steps():
-                  while not finished.wait(12):
-                      counts={}
-                      for item in Path('/proc').iterdir():
-                          if not item.name.isdecimal():continue
-                          try:
-                              comm=(item/'comm').read_text().strip()
-                              if comm not in ('docker','docker-compose','python','python3','containerd-shim','runc','dockerd'):continue
-                              step=(item/'wchan').read_text().strip()
-                              if not step.replace('_','').isalnum(): step='other'
-                              counts[comm+'_'+step]=counts.get(comm+'_'+step,0)+1
-                          except OSError: pass
-                      print('HC6 Export elapsed',round(time.monotonic()-tbase),'s; available',mem(),'MiB',counts,flush=True)
-              watch=threading.Thread(target=steps,daemon=True)
-              watch.start()
-              with TemporaryDirectory() as dest:
-                  try:
-                      p=subprocess.run([sys.executable,'-I',str(new),'export-bundle',dest],input=secrets.token_hex(32)+'\n',text=True,stdout=subprocess.PIPE,timeout=300)
-                  finally:
-                      finished.set()
-                      watch.join()
-                  assert p.returncode==0 and '5 个数据库' in p.stdout
-                  print('HC6 Five database backups verified by offline recovery in',round(time.monotonic()-tbase,2),'s')
-          def mem():
-              return int(Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0])//1024
-          def cpu():
-              times=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
-              return sum(times),sum(times[3:5])
-          import threading,math,statistics
-          verify(True)
-          ballast=[]
-          while mem()>1263 and len(ballast)<420:ballast.append(bytearray(2*1024**2))
-          print('HC6 MemAvailable before load',mem(),'MiB, ballast',len(ballast)*2)
-          samples=[]
-          checks=set()
-          http=[]
-          faults=[]
-          stop=threading.Event()
-          def collect():
-              try:
-                  while not stop.is_set():
-                      for port,route in [(18721,'/healthz'),(18722,'/healthz'),(18722,'/healthz/stores')]:
-                          t=time.monotonic()
-                          data=req(port,route,{})
-                          assert data['ok'] and data['build']=='0.2.2-beta.6'
-                          http.append(time.monotonic()-t)
-                      stop.wait(3)
-              except Exception as e:faults.append(type(e).__name__)
-          def summary(vals):
-              return [round(x*1000,2) for x in (statistics.median(vals),sorted(vals)[math.ceil(len(vals)*.95)-1],max(vals))]
-          def cpu_pct(a,b):
-              return round(100*(1-(b[1]-a[1])/(b[0]-a[0])),2)
-
-          admin=auth(req(18722,'/operator/login',auth(key),{})['token'])
-          with ThreadPoolExecutor(12) as pool:
-              list(pool.map(activate,slots))
-
-              def run_phase(offset,rounds,saturate):
-                  first={r['Id']:r['State']['Health']['Log'][-1]['End'] for r in verify(True)}
-                  started=time.monotonic()
-                  samples.clear()
-                  checks.clear()
-                  http.clear()
-                  faults.clear()
-                  stop.clear()
-                  q=[cpu()]
-                  avail=[mem()]
-                  print('HC6 Run phase',offset,rounds,saturate,flush=True)
-                  watcher=pool.submit(collect)
-                  bu=[]
-                  burns=[]
-                  try:
-                      if saturate:
-                          for _ in range(2):
-                              burns.append(subprocess.Popen([sys.executable,'-I','-c',
-                                  'import os,time; os.nice(5); end=time.monotonic()+180\nwhile time.monotonic()<end: pass']))
-                      for n in range(1,rounds+1):
-                          if n in (3,55):
-                              bu.append(pool.submit(export))
-                          batch(n+offset)
-                          if n%5==0:
-                              for r in verify(True):
-                                  for h in r['State']['Health']['Log']:
-                                      if h['End']>first[r['Id']]:
-                                          assert h['ExitCode']==0
-                                          checks.add((r['Id'],h['End']))
-                              avail.append(mem())
-                              q.append(cpu())
-                          if saturate and n%5==0:
-                              assert all(x['mock'] for x in pool.map(lambda s:req(18721,'/api/dashboard',headers[s]),slots))
-                          time.sleep(0.8)
-                      done(5)
-                      print('HC6 Submission phase done',rounds*10,'after',round(time.monotonic()-started,3),'s, health errors',faults,flush=True)
-                      for b in bu:b.result()
-                      audit(offset+rounds)
-                      verify(True)
-                      assert all(p.poll() is None for p in burns)
-                  finally:
-                      stop.set()
-                      watcher.result()
-                      for p in burns:
-                          p.terminate()
-                          p.wait()
-                  print('HC6 Saturated',saturate,'submissions',len(samples),'sent once',rounds*5,'duplicate',rounds*5,'5 remaining per store, all SQL checks passed')
-                  print('HC6 Docker checks',len(checks),'restarts 0 OOM 0, HTTP monitoring',len(http),'errors',faults)
-                  print('HC6 Orders median P95 max ms',summary(samples),'HTTP probe ms',summary(http))
-                  print('HC6 duration',round(time.monotonic()-started,2),'s, CPU mean and peak interval',cpu_pct(q[0],q[-1]),max(cpu_pct(x,y) for x,y in zip(q,q[1:])), 'min available MiB',min(avail))
-                  assert not faults and len(checks)>=7 and len(http)>=20 and len(samples)==rounds*10
-              run_phase(0,100,False)
-              for s in slots:
-                  items='\n'.join(f'{s}-pressure-{n}' for n in range(50))
-                  assert req(18721,'/api/cards',headers[s],dict(item_id='demo-card',lines=items))['added']==50
-              run_phase(100,50,True)
-              logs=subprocess.run(['docker','logs','harveycloud020-portal-1'],capture_output=True,check=True,text=True)
-              data=logs.stdout+logs.stderr
-              print('HC6 portal retries',data.count('retry=True'),'transport failures',data.count('retry=False'),'upstream 503',data.count('upstream=503'),'portal concurrency warnings',data.count('Exceeded concurrency limit'))
-              assert 'retry=False' not in data and 'upstream=503' not in data and 'Exceeded concurrency limit' not in data
-          LOAD
-      - name: Boot two guests and transfer only synthetic material
+          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/final"
+          cd "$RUNNER_TEMP/final"
+          test "$(wc -l <SHA256SUMS)" = 87
+          sha256sum -c --strict SHA256SUMS
+          echo "::notice::90 repository files, 87 verified manifest entries, SHA-256 874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d"
+      - name: Short real Docker observer check on disposable GitHub runner only
         shell: bash
         run: |
           set -euo pipefail
           test "${{ runner.environment }}" = github-hosted
-          os=noble-server-cloudimg-amd64.img
-          cat >payload/guest.sh <<'GUEST'
-          #!/bin/bash
-          set -euo pipefail
-          trap 'echo HC6 Guest failure line $LINENO exit $?' ERR
-          cd /mnt
-          test -e /mnt/HARVEY_ISOLATED_GUEST
-          test "$(nproc)" -eq 2
           test ! -e /opt/harvey-cloud-020
-          test ! -e /var/run/docker.sock
-          test -z "$(ip route show default)"
-          export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-          echo HC6 "$(head -1 /etc/os-release)" kernel "$(uname -r)" vCPU "$(nproc)"
-          fallocate -l 1280M /swapcheck
-          chmod 600 /swapcheck
-          mkswap /swapcheck >/dev/null
-          swapon /swapcheck
-          echo HC6 "$(grep -E 'MemTotal|SwapTotal' /proc/meminfo | xargs)"
-          cp docker/* /usr/local/bin/
-          mkdir -p /usr/local/lib/docker/cli-plugins
-          cp docker-compose /usr/local/lib/docker/cli-plugins/
-          if ! command -v iptables >/dev/null; then
-            cp -an nettools/. /
-            ldconfig
-            for t in iptables ip6tables; do for s in '' -restore -save;do ln -sf "/usr/sbin/$t-legacy$s" "/usr/local/bin/$t$s";done;done
-          fi
-          iptables --version
-          dockerd --log-level=error --ip6tables=false >/tmp/daemon 2>&1 &
-          for i in $(seq 1 50);do if docker info >/dev/null 2>&1;then break;fi;sleep 1;done
-          if ! docker info >/dev/null 2>&1;then tail -10 /tmp/daemon;exit 1;fi
-          echo HC6 Docker "$(docker version --format '{{.Server.Version}}')" Compose "$(docker compose version --short)"
-          docker load -i image.tar
-          echo HC6 Image loaded
-          zip=/mnt/target/Harvey-Cloud-0.2.2-beta.6.zip
-          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $zip"|sha256sum -c -
-          echo HC6 ZIP digest OK
-          if grep -q 'restore' /var/lib/cloud/data/instance-id; then
-              echo HC6 clean-B
-              test -z "$(docker volume ls -q)"
-              test -z "$(docker ps -aq)"
-              mount -o ro /dev/vdd /media
-              im=$(docker image inspect -f '{{.Id}}' harveycloud-beta:0.2.2)
-              cd /media/kit
-              bundle=$(ls harvey-offhost-*.zip)
-              keys=$(ls harvey-keys-*.hck)
-              read -r sum <digest
-              test "$(sha256sum "$bundle"|cut -d' ' -f1)" = "$sum"
-              cmd=(python3 -I -B "$zip" restore-bundle "$bundle" "$keys" --image "$im" --sha256 "$sum")
-              T=$SECONDS
-              if echo 'invalid-fixture-only-123456789' | "${cmd[@]}" --check >/dev/null 2>&1;then exit 4;fi
-              test ! -e /opt/harvey-cloud-020
-              test -z "$(docker volume ls -q)"
-              echo HC6 B rejected incorrect fixture passphrase
-              "${cmd[@]}" --check </mnt/secret
-              test -z "$(docker volume ls -q)"
-              "${cmd[@]}" --confirm RESTORE-ISOLATED </mnt/secret
-              test -z "$(docker ps -aq)"
-              test "$(docker volume ls -q|wc -l)" -eq 6
-              echo HC6 B six volumes staged elapsed $((SECONDS-T)) seconds
-              cd /opt/harvey-cloud-020
-              test -s .hc/recovery.pending
-              test -s .hc/live.json
-              if sh cloud.sh release-restored --source-fenced "$sum" </dev/null >/dev/null 2>&1;then exit 6;fi
-              test -s .hc/recovery.pending
-              test -z "$(docker ps -aq)"
-              echo HC6 B no takeover without operator confirmation
-              if sh cloud.sh start >/dev/null 2>&1;then exit 5;fi
-              test -z "$(docker ps -aq)"
-              python3 -I - <<'PY'
-          from pathlib import Path
-          import sqlite3,json,subprocess
-          from contextlib import closing
-          def path(k):
-              return Path(subprocess.check_output(['docker','volume','inspect','-f','{{.Mountpoint}}','harveycloud020_'+k],text=True).strip())
-          for p in [*Path('.hc').glob('*.env'),Path('.hc/live.json')]:
-              assert p.stat().st_mode&0o777==0o600
-          for i in range(1,6):
-              root=path('store'+str(i))
-              assert json.loads((root/'membership.json').read_text())['paused']
-              assert (root/'seat_audit.jsonl').is_file()
-              with closing(sqlite3.connect(root/'mock/store.db')) as d:
-                  assert d.execute('pragma integrity_check').fetchone()==('ok',)
-                  assert d.execute("select count(*) from jobs where status='sent' and attempts=1").fetchone()==(150,)
-                  assert d.execute("select count(*) from cards where status='used'").fetchone()==(150,)
-                  assert d.execute("select count(*) from cards where status='unused' and quarantine=1").fetchone()==(5,)
-                  assert not d.execute("select 1 from products where enabled").fetchone()
-          with closing(sqlite3.connect(path('store1')/'web/store.db')) as d:
-              assert d.execute("select cookie,channel from account").fetchone()==('','off')
-              assert d.execute("select since from web_binding").fetchone()==(0,)
-          assert path('ops').is_dir()
-          print('HC6 B 750 sent / 750 used / 25 quarantined / 5 paused / 1 fake live disarmed / no services running')
-          PY
-              echo HC6 All validation steps passed
-              exit 0
-          fi
-
-          python3 -I -B -u - "$zip" <<'PY'
-          import os,sys,time
-          from pathlib import Path
-          sys.path.insert(0,sys.argv[1])
-          from deploy import manager as m
-          os.umask(0o077)
-          m.extract(Path(sys.argv[1]))
-          Path('.hc/original-project').write_text('-\n')
-          Path('.hc/image').write_text(m.command("docker","image","inspect","-f","{{.Id}}",m.IMAGE,capture=True))
-          m.check_image()
-          m.dc('config','-q')
-          print("HC6 MemAvailable before capacity",Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0],"kB")
-          m.capacity()
-          m.free_ports(18721,18722)
-          m.ensure_original(None)
-          available=os.statvfs('/').f_bavail*os.statvfs('/').f_frsize
-          if available>33*2**30:os.posix_fallocate(os.open('/ballast',os.O_CREAT|os.O_WRONLY,0o600),0,available-33*2**30)
-          print("HC6 Preflight complete")
-          import subprocess
-          def cpustat():
-              times=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
-              return sum(times),sum(times[3:5])
-          burns=[subprocess.Popen([sys.executable,'-I','-c','import time; end=time.monotonic()+450\nwhile time.monotonic()<end: pass']) for _ in range(2)]
-          a=cpustat()
-          t=time.monotonic()
-          try:
-              m.up_wait(*m.ALL)
-              m.status()
-              b=cpustat()
-              assert all(p.poll() is None for p in burns)
-              print("HC6 Boot with two busy loops CPU mean",round(100*(1-(b[1]-a[1])/(b[0]-a[0])),2),"percent")
-          finally:
-              for p in burns:
-                  p.terminate()
-                  p.wait()
-          print("HC6 Seven Docker services healthy in",round(time.monotonic()-t,3),"s under 420s limit")
-          PY
-          echo HC6 "Disk $(df -h / | tail -1 | xargs)"
-          python3 -I -B -u /mnt/load-kvm.py
-          cd /opt/harvey-cloud-020
-          docker compose -f compose.vps.yml stop >/dev/null 2>&1
+          test -z "$(docker ps -aq)"
+          test -z "$(docker volume ls -q)"
+          sudo python3 -I -B Harvey-Cloud-0.2.2-beta.6.zip install
           python3 -I -B - <<'PY'
-          import sys,json,pathlib
-          sys.path.insert(0,'.')
-          from deploy import manager as m
-          m.LIVE.write_text(json.dumps(m.overlay({'services':{},'networks':{}},'hc01','standalone','998877665')))
-          m.LIVE.chmod(0o600)
-          PY
-          docker run --network none --rm --read-only --cap-drop ALL --user=10001:10001 --no-healthcheck -i --env-file .hc/HC01.env -v harveycloud020_store1:/data harveycloud-beta:0.2.2 python -B - <<'PY'
-          from app.database import Database,Account,WebBinding
-          from app.config import Config
+          import subprocess,json,time,sys
           from pathlib import Path
-          import asyncio,os,secrets
-          async def main():
-              db=Database(Config(secrets.token_urlsafe(24),Path('/data'),False,data_key=os.environ['HC_DATA_KEY']))
-              await db.start()
-              async with db.write() as s:
-                  s.add(WebBinding(id=1,seller='998877665',device='fixture',since=50))
-                  (await s.get(Account,1)).cookie=db.seal('offline-fixture')
-              await db.stop()
-          asyncio.run(main())
-          PY
-          mount /dev/vdd /media
-          install -d -m 700 /media/kit
-          python3 -I -B "$zip" export-bundle /media/kit </mnt/secret >/tmp/export-status
-          grep -q '6 个数据库' /tmp/export-status
-          python3 -I -B "$zip" backup-age
-          test -z "$(docker ps -q)"
-          cd /media/kit
-          sha256sum harvey-offhost-*.zip|cut -d' ' -f1 >digest
-          echo HC6 A six databases exported and verified with no public NIC
-          cd /
-          sync
-          umount /media
-          echo HC6 All validation steps passed
-          GUEST
-          truncate -s 256M handoff.img
-          mkfs.ext4 -q -F handoff.img
-          openssl rand -hex 32 >payload/secret
-          truncate -s 1G data.img
-          mkfs.ext4 -q -F -d payload data.img
-          cat >user-data <<'INIT'
-          #!/bin/bash
-          stty -F /dev/ttyS1 raw -echo
-          exec >/dev/ttyS1 2>&1
-          trap 'rc=$?; echo HC6 Guest exit $rc; sync; sleep 1; poweroff -f' EXIT
-          echo HC6 MEMPROBE $(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-          set -e
-          mount -o ro /dev/vdb /mnt
-          bash /mnt/guest.sh
-          INIT
-          boot(){
-            echo "instance-id: id-$1" >meta
-            cloud-localds "seed-$1.img" user-data meta
-            sudo timeout 970s qemu-system-x86_64 -machine accel=kvm -cpu host -m "$2" -smp 2 -nodefaults -display none -monitor none -nic none -serial file:"$1.boot" -serial stdio -no-reboot -drive "file=$os,format=qcow2,if=virtio,snapshot=on" -drive file=data.img,format=raw,if=virtio,snapshot=on -drive "file=seed-$1.img,format=raw,if=virtio,snapshot=on" -drive file=handoff.img,format=raw,if=virtio 2>&1 | tee "$1.log" | sed -un 's/^HC6 /::notice::/p' || { tail -22 "$1.log";return 1; }
-            tr -d '\r' <"$1.log" | grep '^HC6 ' > /dev/null || { tail -12 "$1.boot"; tail -18 "$1.log";return 1; }
-          }
-          boot pressure 2560
-          grep -E '^HC6 (Boot with|Seven Docker|Disk |MemAvailable before load)' pressure.log | sed 's/^HC6 /::notice::verified /'
-          grep -q 'HC6 All validation steps passed' pressure.log || { tail -40 pressure.log;exit 1; }
-
-          boot restore 2560
-          grep -q 'HC6 B 750 sent' restore.log && grep -q 'HC6 All validation steps passed' restore.log || { tail -35 restore.log;exit 1; }
-  upgrade:
-    name: beta.5 upgrade and rollback (${{ matrix.mode }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [mock, mixed]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 606c65fa7a39cd437f624444e73d207448988d65
-          path: old
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: c72194351a1d5dc6f3f407ac84cbc2381cc10bf9
-          path: new
-          persist-credentials: false
-      - name: Fresh GitHub-hosted Docker only
-        env:
-          MODE: ${{ matrix.mode }}
-        run: |
-          set -euo pipefail
-          test "${{ runner.environment }}" = github-hosted
-          test ! -e /opt/harvey-cloud-020
-          (cd old && python3 -I cloud/build.py)
-          (cd new && python3 -I cloud/build.py)
-          prev="$PWD/old/Harvey-Cloud-0.2.2-beta.5.zip"
-          pkg="$PWD/new/Harvey-Cloud-0.2.2-beta.6.zip"
-          echo "d5fcbaabfb6025e6dc20b0bfb5a53b9570cf3117c4ee0b4a8eb40e545b076a8a  $prev"|sha256sum -c -
-          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $pkg"|sha256sum -c -
-          sudo python3 -I "$prev" install
-          sudo python3 -I -B -u - "$pkg" "$MODE" <<'PY'
-          import json,os,sys,secrets,urllib.request as net
-          from pathlib import Path
-          from unittest.mock import patch
-          sys.path.insert(0,sys.argv[1])
-          from deploy import upgrade as u, manager as m
-          os.chdir(m.ROOT)
-          os.umask(0o077)
-          pkg=Path(sys.argv[1])
-          def send(port,path,body,headers):
-              req=net.Request('http://127.0.0.1:'+str(port)+path, data=json.dumps(body).encode(),headers=dict(headers,**{'Content-Type':'application/json'}))
-              with net.build_opener(net.ProxyHandler({})).open(req,timeout=12) as r:return json.load(r)
-          def auth(token):return {'Authorization':'Bearer '+token}
-          token=dict(x.split('=',1) for x in Path('.hc/ops.env').read_text().splitlines())['HC_OPERATOR']
-          admin=auth(send(18722,'/operator/login',{},auth(token))['token'])
-          inv=send(18722,'/operator/stores/HC01',dict(action='invite',label='internal trial'),admin)['invitation']
-          assert send(18721,'/cloud/login',dict(password=secrets.token_hex(24),invitation=inv),{'X-Workspace':'HC01'})['mock']
-          if sys.argv[2]=='mixed':
-              m.LIVE.write_text(json.dumps(m.overlay(dict(services={},networks={}),'hc01','standalone','998877665')))
-              m.up_wait('--no-deps','hc01')
-          env={f:f.read_bytes() for f in Path('.hc').glob('*.env')}
-          live=m.LIVE.read_bytes() if m.LIVE.exists() else None
-          image=Path('.hc/image').read_text()
-          u.upgrade(pkg,False)
-          try:
-              with patch.object(m,'status',side_effect=RuntimeError('injected-after-start')):
-                  u.upgrade(pkg,True)
-          except RuntimeError as e:
-              assert 'injected-after-start' in str(e),str(e)
-          else:raise RuntimeError('rollback not exercised')
-          assert Path('.hc/build').read_text().strip()=='0.2.2-beta.5'
-          assert m.command('docker','image','inspect','-f','{{.Id}}',m.IMAGE,capture=True)==image
-          u.upgrade(pkg,False)
-          print('::notice::old image/build recovered, retry preflight passed')
-          u.upgrade(pkg,True)
-          m.status()
-          assert all(f.read_bytes()==b for f,b in env.items()) and len(env)==6
-          assert (m.LIVE.read_bytes() if m.LIVE.exists() else None)==live
-          assert Path('.hc/build').read_text().strip()=='0.2.2-beta.6'
-          try:u.upgrade(pkg,False)
-          except RuntimeError:pass
-          else:raise RuntimeError('repeat allowed')
-          print('::notice::'+sys.argv[2]+' actual upgrade, rollback and repeat refusal passed')
-          PY
-
-  edge:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Exercise operations manual's login rule with dummy responses
-        run: |
-          set -euo pipefail
-          test "${{ runner.environment }}" = github-hosted
-          sudo apt-get -qq update
-          apt-get download nginx >/dev/null
-          dpkg-deb -x nginx_*.deb nginx-package
-          python3 - <<'PY'
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          from threading import Thread
-          from pathlib import Path
-          from subprocess import run, Popen
-          import http.client as client,time
-          class Dummy(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  self.send_response(204)
-                  self.end_headers()
-              def log_message(self,*a):pass
-          with HTTPServer(('127.0.0.1',18721),Dummy) as svc:
-              Thread(target=svc.serve_forever,daemon=True).start()
-              text=Path('docs/operations.md').read_text().split('## 公网登录保护')[1].split('```nginx')[1].split('```')[0]
-              config=text.replace("location = /cloud/login","server { listen 127.0.0.1:18922; location / { proxy_pass http://127.0.0.1:18721; } location = /cloud/login")
-              Path("edge.conf").write_text("daemon off; pid nginx.pid; error_log stderr; events {} http { access_log off; client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fast; uwsgi_temp_path uwsgi; scgi_temp_path scgi; "+config+" } }")
-              args=['nginx-package/usr/sbin/nginx','-p',str(Path.cwd())+'/', '-c','edge.conf','-e','stderr']
-              run([*args,'-t'],check=True)
-              with Popen(args) as proc:
-                  try:
-                      time.sleep(1)
-                      def check(path,ip='127.0.0.1'):
-                          c=client.HTTPConnection('127.0.0.1',18922,timeout=3,source_address=(ip,0))
-                          c.request('POST',path,b'')
-                          v=c.getresponse().status
-                          c.close()
-                          return v
-                      statuses=[check('/cloud/login') for _ in range(5)]
-                      assert statuses==[204]*4+[429],statuses
-                      assert check('/cloud/login','127.0.0.2')==204
-                      assert check('/cloud/confirm')==204
-                      assert check('/api/account/automatic/false')==204
-                      print('::notice::One shared IP limited as expected, second IP, confirmation and emergency stop unaffected. Loopback only.')
-                  finally:
-                      proc.terminate()
-                      svc.shutdown()
+          def dc(*args):
+              return subprocess.check_output(['docker',*args],text=True,timeout=110).strip()
+          name="beta6-lab-short-watch"
+          args=['run','-d','--name',name,'--network','host','--read-only','--cap-drop','ALL','--no-healthcheck',
+            '--security-opt=no-new-privileges','--cpus=0.05','--memory=96m','--memory-swap=96m','--pids-limit=16',
+            '--restart=no','--pull=never','--log-driver=json-file','--log-opt=max-size=2m','--log-opt=max-file=2',
+            'harveycloud-beta:0.2.2','python','-I','-u','/srv/app/cloud_watch.py','75','standalone']
+          c=dc(*args)
+          print('::notice::Short disposable Docker check only, independent of any 72h run')
+          for i in range(3):
+              time.sleep(6 if i==0 else 25)
+              r=json.loads(dc('inspect',c))[0]
+              assert r['HostConfig']['Memory']==96*1024*1024 and r['State']['Running']
+              assert not r['RestartCount'] and not r['State']['OOMKilled']
+              print('::notice::Observation sample',i+1,dc('stats','--no-stream','--format','{{.MemUsage}}',c))
+          assert dc('wait',c)=='0'
+          state=json.loads(dc('inspect',c))[0]
+          assert not state['RestartCount'] and not state['State']['OOMKilled']
+          last=dc('logs',c).splitlines()[-1]
+          assert '0.2.2-beta.6' in last and '异常 0 次' in last and '已观察 75 秒' in last and '全部在线' in last
+          print('::notice::'+last+' restart=0 OOM=false')
           PY
