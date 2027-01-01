@@ -47,7 +47,10 @@ def panel(private, transport=None, operator=None, keys=None, ops_root=None, moni
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(65, connect=4, pool=3),
-            limits=httpx.Limits(max_connections=48),
+            # A throttled worker can close a pooled socket as the next request starts.
+            # Keep one connection per in-flight exchange, never an idle write socket.
+            limits=httpx.Limits(max_connections=48, max_keepalive_connections=0),
+            headers={"Connection": "close"},
         ) as c:
             app.state.c = c
             if private:
@@ -245,19 +248,39 @@ def panel(private, transport=None, operator=None, keys=None, ops_root=None, moni
             query=request.scope["query_string"],
         )
         c = app.state.c
-        try:
-            r = await c.send(
-                c.build_request(
-                    request.method, address, headers=headers, content=bytes(payload)
-                ),
-                stream=True,
-            )
-        except httpx.HTTPError:
-            fail(503, "店铺暂不可用，请联系运营人员")
+        # No automatic replay after a write, including ambiguous disconnects.
+        dashboard = request.method == "GET" and path == "api/dashboard"
+        for attempt in range(2):
+            try:
+                r = await c.send(
+                    c.build_request(
+                        request.method, address, headers=headers, content=bytes(payload)
+                    ),
+                    stream=True,
+                )
+                break
+            except httpx.HTTPError as exc:
+                # Connect failures occur before HTTP transmission. Only the dashboard
+                # may retry a dropped response, and only before returning any headers.
+                retry = attempt == 0 and (
+                    isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                    or dashboard and isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError))
+                )
+                logging.warning(
+                    "relay slot=%s method=%s transport=%s retry=%s",
+                    slot, request.method, type(exc).__name__, retry,
+                )
+                if not retry:
+                    fail(503, "店铺暂不可用，请核对操作记录后再试")
+                await asyncio.sleep(0.1)
         if r.is_redirect or r.status_code >= 500:
             code = 503 if r.is_redirect else r.status_code
             maint = r.status_code == 503 and r.headers.get("x-harvey-maintenance") == "1"
             await r.aclose()
+            logging.warning(
+                "relay slot=%s method=%s upstream=%s maintenance=%s",
+                slot, request.method, r.status_code, maint,
+            )
             fail(
                 code,
                 MAINTENANCE_DETAIL
