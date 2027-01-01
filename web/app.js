@@ -1958,8 +1958,10 @@ const backupNames = {
 };
 async function fileAction(file, action) {
   const download = action === "download";
+  const remove = action === "remove";
+  if (remove && !window.confirm("请确认已下载并保存 " + file.name + "。永久删除该手动快照？")) return;
   const master = await verifyAdmin(
-    (download ? "下载加密快照" : "校验快照") +
+    (remove ? "永久删除该手动快照" : download ? "下载加密快照" : "校验快照") +
       " · " +
       fmt(file.at) +
       "。恢复须由运营人员使用对应密钥操作。",
@@ -1972,6 +1974,7 @@ async function fileAction(file, action) {
     download,
     master,
   );
+  if (remove) return backups();
   if (!download) {
     text(
       "backupHint",
@@ -2016,6 +2019,8 @@ async function backups() {
         (file.size / 1024).toFixed(1) + " KB · " + file.name,
         button("校验", () => fileAction(file, "verify")),
         button("下载", () => fileAction(file, "download")),
+        ...(file.kind === "manual" && file !== b.files.find((row) => row.kind === "manual")
+          ? [button("删除", () => fileAction(file, "remove"))] : []),
       ),
     ),
   );
