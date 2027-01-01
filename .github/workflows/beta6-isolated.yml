@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 614fcb4239a93b0ca582fd9ffe44de567657ffe7
+          ref: c72194351a1d5dc6f3f407ac84cbc2381cc10bf9
           persist-credentials: false
       - name: Test pinned build in isolated Ubuntu with no guest NIC
         shell: bash
@@ -19,17 +19,21 @@ jobs:
           set -euo pipefail
           test "${{ runner.environment }}" = github-hosted
           test -c /dev/kvm
+          echo "::notice::Tested source tree $(git rev-parse HEAD^{tree})"
           sudo apt-get -qq update
           sudo apt-get -yqq --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils genisoimage >/dev/null
           python3 -I cloud/build.py
           zip=Harvey-Cloud-0.2.2-beta.6.zip
-          echo "64ce8a01d572b1c67a8f2bf887625ecdabe2d683392f0d6092fcea0e411a5886  $zip"|sha256sum -c -
+          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $zip"|sha256sum -c -
           mkdir -p payload/target payload/nettools
           cp "$zip" payload/target/
           touch payload/HARVEY_ISOLATED_GUEST
           unzip -q "$zip" -d workload
           (cd workload && sha256sum --strict -c SHA256SUMS >/dev/null)
-          docker build -q -t harveycloud-beta:0.2.2 workload
+          test ! -e /opt/harvey-cloud-020
+          sudo python3 -I -B "$zip" prepare-restore
+          docker run --rm --read-only --network none --cap-drop ALL harveycloud-beta:0.2.2 python -I -c "assert open('/srv/requirements.txt').read()"
+          echo "::notice::Built from private prepare-restore context, manifest readable by runtime user"
           docker save -o payload/image.tar harveycloud-beta:0.2.2
           base=https://cloud-images.ubuntu.com/noble/current
           curl -fsSL --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
@@ -59,7 +63,7 @@ jobs:
           new = Path('target/Harvey-Cloud-0.2.2-beta.6.zip').resolve()
           assert Path('/mnt/HARVEY_ISOLATED_GUEST').is_file() and len(os.sched_getaffinity(0))==2
           upgrade = False
-          assert hashlib.sha256(new.read_bytes()).hexdigest() == '64ce8a01d572b1c67a8f2bf887625ecdabe2d683392f0d6092fcea0e411a5886'
+          assert hashlib.sha256(new.read_bytes()).hexdigest() == '874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d'
           assert not (root/'.hc/live.json').exists()
           cfg = {p:p.read_bytes() for p in (root/'.hc').glob('*.env')}
           assert len(cfg) == 6
@@ -293,7 +297,7 @@ jobs:
           docker load -i image.tar
           echo HC6 Image loaded
           zip=/mnt/target/Harvey-Cloud-0.2.2-beta.6.zip
-          echo "64ce8a01d572b1c67a8f2bf887625ecdabe2d683392f0d6092fcea0e411a5886  $zip"|sha256sum -c -
+          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $zip"|sha256sum -c -
           echo HC6 ZIP digest OK
           if grep -q 'restore' /var/lib/cloud/data/instance-id; then
               echo HC6 clean-B
@@ -321,6 +325,10 @@ jobs:
               cd /opt/harvey-cloud-020
               test -s .hc/recovery.pending
               test -s .hc/live.json
+              if sh cloud.sh release-restored --source-fenced "$sum" </dev/null >/dev/null 2>&1;then exit 6;fi
+              test -s .hc/recovery.pending
+              test -z "$(docker ps -aq)"
+              echo HC6 B no takeover without operator confirmation
               if sh cloud.sh start >/dev/null 2>&1;then exit 5;fi
               test -z "$(docker ps -aq)"
               python3 -I - <<'PY'
@@ -449,6 +457,7 @@ jobs:
             tr -d '\r' <"$1.log" | grep '^HC6 ' > /dev/null || { tail -12 "$1.boot"; tail -18 "$1.log";return 1; }
           }
           boot pressure 2560
+          grep -E '^HC6 (Boot with|Seven Docker|Disk |MemAvailable before load)' pressure.log | sed 's/^HC6 /::notice::verified /'
           grep -q 'HC6 All validation steps passed' pressure.log || { tail -40 pressure.log;exit 1; }
 
           boot restore 2560
@@ -469,7 +478,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 614fcb4239a93b0ca582fd9ffe44de567657ffe7
+          ref: c72194351a1d5dc6f3f407ac84cbc2381cc10bf9
           path: new
           persist-credentials: false
       - name: Fresh GitHub-hosted Docker only
@@ -484,7 +493,7 @@ jobs:
           prev="$PWD/old/Harvey-Cloud-0.2.2-beta.5.zip"
           pkg="$PWD/new/Harvey-Cloud-0.2.2-beta.6.zip"
           echo "d5fcbaabfb6025e6dc20b0bfb5a53b9570cf3117c4ee0b4a8eb40e545b076a8a  $prev"|sha256sum -c -
-          echo "64ce8a01d572b1c67a8f2bf887625ecdabe2d683392f0d6092fcea0e411a5886  $pkg"|sha256sum -c -
+          echo "874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  $pkg"|sha256sum -c -
           sudo python3 -I "$prev" install
           sudo python3 -I -B -u - "$pkg" "$MODE" <<'PY'
           import json,os,sys,secrets,urllib.request as net
