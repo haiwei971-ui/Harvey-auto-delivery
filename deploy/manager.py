@@ -46,7 +46,7 @@ ALL = (*STORES, "portal", "ops")
 LIVE = Path(".hc/live.json")
 NEED = 1632  # 1120 for seven containers plus 512 for the host and delivery service
 HELP = """Harvey Cloud 0.2.2 · VPS 实单安全与运维增强版
-  upgrade-check     从原始 ZIP 只读核对 0.2.0/0.2.1 环境、实单席位与在途订单
+  upgrade-check     只读核对 0.2.0、0.2.1 及已登记的 0.2.2 旧构建、实单席位与在途订单
   upgrade           维护模式下排空在途订单、自动加密备份并原地升级，实单保持停发
   check             只读检查原服务、系统余量与端口
   install           首次安装 5 个模拟工作区，只绑定本机端口
