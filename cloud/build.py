@@ -8,7 +8,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "cloud/SHA256SUMS"
-OUTPUT = ROOT / "Harvey-Cloud-0.2.2-beta.4.zip"
+OUTPUT = ROOT / "Harvey-Cloud-0.2.2-beta.5.zip"
 TOP = {
     ".dockerignore",
     ".gitignore",
