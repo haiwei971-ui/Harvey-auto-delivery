@@ -86,7 +86,12 @@ jobs:
               python -m deploy.generate
               docker compose -f compose.vps.yml config --quiet
               docker compose -f compose.https.yml config --quiet
+              # Match the private umask used by prepare-restore. The runtime
+              # user must be able to read the public dependency manifest.
+              chmod 0600 requirements.txt
               docker build -t harveycloud-beta:0.2.2 .
+              chmod 0644 requirements.txt
+              docker run --rm --network none --read-only --cap-drop ALL harveycloud-beta:0.2.2 python -I -c 'from pathlib import Path; assert Path("/srv/requirements.txt").read_bytes()'
               docker run --rm --network none harveycloud-beta:0.2.2 python -I -c 'import sys; sys.path.insert(0,"/srv"); from app import edge, worker, cloud_watch, offhost_crypto'
               docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:mode=1777,size=6g \
                 -v "$PWD:/checks:ro" -w /checks -e PYTHONPATH=/checks:/checks/tests \
