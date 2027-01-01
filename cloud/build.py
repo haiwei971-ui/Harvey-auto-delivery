@@ -1,5 +1,6 @@
 """Build the pinned Cloud beta from source without Git, credentials or Docker."""
 
+import ast
 import hashlib
 import io
 from pathlib import Path
@@ -8,7 +9,21 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "cloud/SHA256SUMS"
-OUTPUT = ROOT / "Harvey-Cloud-0.2.2-beta.5.zip"
+def release():
+    tree = ast.parse((ROOT / "app/__init__.py").read_text(encoding="utf-8"))
+    fields = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)}
+    version, build = fields["VERSION"], fields["BUILD"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(
+        re.escape(version) + r"(?:-(?:beta|rc)\.[1-9]\d*)?", build
+    ):
+        raise SystemExit("版本格式错误")
+    contract = f'"version":"{version}","build":"{build}"'
+    if contract not in (ROOT / "deploy/healthcheck.sh").read_text():
+        raise SystemExit("健康探针与应用构建不一致")
+    return build
+
+
+OUTPUT = ROOT / f"Harvey-Cloud-{release()}.zip"
 TOP = {
     ".dockerignore",
     ".gitignore",
