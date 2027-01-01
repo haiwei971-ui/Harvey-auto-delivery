@@ -1,0 +1,32 @@
+name: Cloud beta.6 Docker regression
+on:
+  pull_request:
+    branches: [feat/cloud-0.2.2]
+  push:
+    branches: [feat/cloud-0.2.2, 'ops/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  beta6:
+    name: Frozen package, inspection and five-store load
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Reproduce frozen beta.6 and fingerprint inspector
+        run: |
+          sha256sum operations/inspect_beta6.py
+          python3 -IB cloud/build.py
+          echo '874a082ffc540cfef8563f02e3164bad787ecd4537fb434b42fc0e4e0bd9e77d  Harvey-Cloud-0.2.2-beta.6.zip' | sha256sum -c -
+          echo '4dfbfa929b3eaea453ebd7e2fbf3f8c69c5e5b9a95d8704bb5f00403e16cbc2b  cloud/SHA256SUMS' | sha256sum -c -
+      - name: Verify read-only inspection with simulated records
+        run: |
+          python3 -IB operations/inspect_beta6.py --help
+          python3 -B operations/test_inspect.py
+      - name: Cold boot and five-store regression under contention
+        run: python3 -IBu operations/load_regression.py
