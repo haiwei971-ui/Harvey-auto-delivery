@@ -19,7 +19,7 @@ GitHub Actions 的每个任务都从主分支、功能分支或拉取请求的�
 set -euo pipefail
 python3.12 -I cloud/build.py
 tmp=$(mktemp -d)
-unzip -q Harvey-Cloud-0.2.2-beta.4.zip -d "$tmp/cloud"
+unzip -q Harvey-Cloud-0.2.2-beta.5.zip -d "$tmp/cloud"
 cmp cloud/SHA256SUMS "$tmp/cloud/SHA256SUMS"
 cd "$tmp/cloud"
 sha256sum --strict -c SHA256SUMS
@@ -56,6 +56,8 @@ git diff -- cloud/SHA256SUMS
 
 ### Docker 健康检查
 
-镜像内的 Bash 探针固定访问容器内的 127.0.0.1 端口 8000。探针要求 HTTP 200、完整的响应体、正确的版本和构建号。改动 FastAPI 返回格式或发布版本时，应同步调整 deploy/healthcheck.sh 并运行 test_healthcheck。镜像保持每 30 秒检查一次、单次上限 8 秒、启动宽限 45 秒、连续失败 3 次转为不健康。观察容器的检查逻辑独立。
+镜像内的 Bash 探针固定访问容器内的 127.0.0.1 端口 8000。探针要求 HTTP 200、完整的响应体、正确的版本和构建号。改动 FastAPI 返回格式或发布版本时，应同步调整 deploy/healthcheck.sh 并运行 test_healthcheck。首次成功前的 300 秒宽限期内每 10 秒检查一次，之后每 30 秒一次。单次上限 8 秒，连续失败 3 次转为不健康。用实际部署命令核对每批 420 秒的等待上限，并验证退出或持续不健康仍会阻止切换。观察容器的检查逻辑独立。
 
 在独立测试主机上记录冷启动时长，再在五个模拟席位同时提交订单和导出备份时，持续采集七个容器的 State.Health.Log、RestartCount 和 OOMKilled。Docker 仅保留最近几次检查，建议每 20 秒采样一次，按容器和开始时间去重。分开记录探针超时、HTTP 错误和应用未就绪。若出现异常，不要仅通过延长超时或调高 CPU 限额放行。
+
+对五店重复提交同一模拟单号时，分别记录首次响应、入口传输重试次数和数据库最终状态。每个席位每个订单只能有一次发送尝试和一次扣卡。另行注入建连失败、看板断连、写后断连和维护响应，确认不重放可能已生效的写入。禁止在正在观察的 VPS 上运行压测。
