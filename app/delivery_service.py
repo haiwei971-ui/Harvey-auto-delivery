@@ -142,6 +142,11 @@ class DeliveryService:
     async def note(self, s, message):
         await note(s, message, cloud=bool(self.store))
 
+    def poll_offset(self):
+        if self.web and self.store:
+            return (int(self.store.slot[-1]) - 1) * 6
+        return 0
+
     async def boot(self):
         if not self.db.config.mock:
             async with self.db.session() as s:
@@ -164,6 +169,10 @@ class DeliveryService:
     async def start(self):
         if self.tasks:
             raise RuntimeError("后台任务已启动")
+        # Only a cold start may delay the first direct probe. Delivery is disarmed
+        # before start(). Periodic probe/poll inherit this phase, retries do not.
+        if self.poll_offset() and self.store.active():
+            await asyncio.sleep(self.poll_offset())
         await self.boot()
         for fn, interval in [
             (self.reconnect, 1),
