@@ -19,7 +19,7 @@ GitHub Actions 的每个任务都从主分支、功能分支或拉取请求的�
 set -euo pipefail
 python3.12 -I cloud/build.py
 tmp=$(mktemp -d)
-unzip -q Harvey-Cloud-0.2.2-beta.5.zip -d "$tmp/cloud"
+unzip -q Harvey-Cloud-0.2.2-beta.6.zip -d "$tmp/cloud"
 cmp cloud/SHA256SUMS "$tmp/cloud/SHA256SUMS"
 cd "$tmp/cloud"
 sha256sum --strict -c SHA256SUMS
@@ -61,3 +61,7 @@ git diff -- cloud/SHA256SUMS
 在独立测试主机上记录冷启动时长，再在五个模拟席位同时提交订单和导出备份时，持续采集七个容器的 State.Health.Log、RestartCount 和 OOMKilled。Docker 仅保留最近几次检查，建议每 20 秒采样一次，按容器和开始时间去重。分开记录探针超时、HTTP 错误和应用未就绪。若出现异常，不要仅通过延长超时或调高 CPU 限额放行。
 
 对五店重复提交同一模拟单号时，分别记录首次响应、入口传输重试次数和数据库最终状态。每个席位每个订单只能有一次发送尝试和一次扣卡。另行注入建连失败、看板断连、写后断连和维护响应，确认不重放可能已生效的写入。禁止在正在观察的 VPS 上运行压测。
+
+## beta.6 发布检查
+
+测试覆盖精确构建、无标签残留卷、恢复源完整性、快照空间保护、错峰、过期告警退出码及六库隔离。每个候选构建须分别记录模拟和混合席位的升级回退、高负载下的请求及库存一致性、两台独立主机之间的恢复结果。短测和临时目录测试都不能替代真实连续 72 小时观察。生产 WAF、异机回执、通知送达与获授权的首单均须单独验收。

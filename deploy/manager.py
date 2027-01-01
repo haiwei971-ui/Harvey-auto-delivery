@@ -13,12 +13,11 @@ import urllib.request
 import zipfile
 import tempfile
 from pathlib import Path
+from app import BUILD, VERSION
 from .generate import generate
 from .original import discover
 
 ROOT = Path("/opt/harvey-cloud-020")
-VERSION = "0.2.2"
-BUILD = "0.2.2-beta.5"
 IMAGE = f"harveycloud-beta:{VERSION}"
 PROJECT = "harveycloud020"
 DOMAIN = os.environ.get("HC_DOMAIN", "").strip().lower()
@@ -47,7 +46,7 @@ ALL = (*STORES, "portal", "ops")
 LIVE = Path(".hc/live.json")
 NEED = 1632  # 1120 for seven containers plus 512 for the host and delivery service
 HELP = """Harvey Cloud 0.2.2 · VPS 实单安全与运维增强版
-  upgrade-check     从原始 ZIP 只读核对 0.2.0/0.2.1 环境、实单席位与在途订单
+  upgrade-check     只读核对 0.2.0、0.2.1 及已登记的 0.2.2 旧构建、实单席位与在途订单
   upgrade           维护模式下排空在途订单、自动加密备份并原地升级，实单保持停发
   check             只读检查原服务、系统余量与端口
   install           首次安装 5 个模拟工作区，只绑定本机端口
@@ -55,6 +54,10 @@ HELP = """Harvey Cloud 0.2.2 · VPS 实单安全与运维增强版
   start / stop      启停内测 7 个服务，保留数据和密钥
   operator          在私密终端查看运营密钥
   trial             用 5 个模拟客户执行短测，独立临时库
+  prepare-restore    空机准备受核验的恢复镜像
+  restore-bundle     仅在空机执行检查或隔离恢复，详见运维手册
+  release-restored   人工确认源端已封存后启动已暂停的恢复环境
+  backup-age         检查最近一次导出时间，超过一天返回失败
   watch / report    后台只读观察 72 小时 / 检查观察进度
   enable-https      仅供 80、443 空闲且域名独占的服务器
   verify-https      校验域名、证书和客户入口
@@ -206,7 +209,7 @@ def capacity(threshold=NEED):
     )
 
 
-def check():
+def check(*, restore_image=None):
     print(f"Harvey Cloud {VERSION} · 单机只读预检", flush=True)
     need(sys.version_info >= (3, 10), "需使用 Python 3.10 或更高版本")
     version = command(
@@ -252,22 +255,16 @@ def check():
             capture=True,
         )
         need(not refs, "发现已有内测资源，请先检查，禁止覆盖")
-    need(
-        not command(
-            "docker",
-            "volume",
-            "ls",
-            "-q",
-            "--filter",
-            "name=harveycloud020_store",
-            capture=True,
-        ),
-        "发现旧数据卷，禁止替换密钥",
-    )
-    need(
-        not command("docker", "image", "ls", "-q", IMAGE, capture=True),
-        "同名镜像已存在，停止重复初始化",
-    )
+    owned_names = {PROJECT + "_ops", *(PROJECT + f"_store{i}" for i in range(1, 6))}
+    volumes = set(command("docker", "volume", "ls", "-q", capture=True).splitlines())
+    need(not owned_names.intersection(volumes), "发现同名旧数据卷，禁止替换密钥")
+    if restore_image:
+        need(re.fullmatch("sha256:[0-9a-f]{64}", restore_image) and
+             command("docker", "image", "inspect", "-f", "{{.Id}}", IMAGE, capture=True) == restore_image,
+             "恢复镜像与预期 ID 不符")
+    else:
+        need(not command("docker", "image", "ls", "-q", IMAGE, capture=True),
+             "同名镜像已存在，停止重复初始化")
     print("预检通过，内测将使用本机 18721 和 18722。未执行安装")
     return mark
 
@@ -522,6 +519,39 @@ def verify_tls():
     print("客户入口证书及响应正常，运营和内部路径返回 404")
 
 
+def archive_watch(name):
+    rows = command("docker", "ps", "-aq", "--no-trunc", "--filter",
+                   f"name=^/{name}$", capture=True)
+    if not rows:
+        return
+    need(re.fullmatch("[0-9a-f]{64}", rows), "观察容器身份不明")
+    row = json.loads(command("docker", "inspect", "-f", "{{json .}}", rows, capture=True))
+    args = row["Config"]["Cmd"]
+    recovery_hash = "73f33db976cc91c8606d94db9f397073543fb08cf3548efc329169a91e92c544"
+    recovered = (isinstance(args, list) and len(args) == 7
+                 and args[:6] == ["python", "-I", "-S", "-B", "-u", "-c"]
+                 and hashlib.sha256(args[-1].encode()).hexdigest() == recovery_hash
+                 and (row["Config"].get("Labels") or {}).get("harvey.recovery.20270101") == recovery_hash)
+    need(row["Name"] == "/" + name and row["State"]["Status"] == "exited"
+         and row["State"]["Running"] is False and isinstance(args, list)
+         and (recovered or ("/srv/app/cloud_watch.py" in args and "259200" in args)),
+         "观察仍在进行或容器来源不明，禁止重复启动")
+    root = ROOT / ".hc" / "watch-history"
+    need(not root.is_symlink(), "观察存档异常")
+    root.mkdir(exist_ok=True, mode=0o700)
+    log = command("docker", "logs", "--tail", "5000", rows, capture=True)
+    record = {k: row["State"][k] for k in ("StartedAt","FinishedAt","OOMKilled","ExitCode")}
+    record.update(image=row["Image"], restarts=row["RestartCount"], log=log)
+    target = root / (rows + ".json")
+    if not target.exists():
+        with target.open("x") as out:
+            json.dump(record, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
+    need(not target.is_symlink() and json.loads(target.read_text()) == record, "观察存档不一致")
+    command("docker", "rename", rows, name + "-history-" + rows[:12])
+
+
 def report(start_new=False):
     name = PROJECT + "-watch"
     if start_new:
@@ -529,6 +559,7 @@ def report(start_new=False):
         status()
         capacity(540)
         mark = original()
+        archive_watch(name)
         command(
             "docker",
             "run",
@@ -543,7 +574,14 @@ def report(start_new=False):
             "--no-healthcheck",
             "--security-opt=no-new-privileges",
             "--cpus=0.05",
-            "--memory=40m",
+            "--memory=96m",
+            "--memory-swap=96m",
+            "--pids-limit=16",
+            "--restart=no",
+            "--pull=never",
+            "--log-driver=json-file",
+            "--log-opt=max-size=2m",
+            "--log-opt=max-file=2",
             IMAGE,
             "python",
             "-I",
@@ -558,7 +596,7 @@ def report(start_new=False):
             "docker",
             "inspect",
             "-f",
-            "{{.State.Status}} / exit={{.State.ExitCode}}",
+            "{{.State.Status}} / exit={{.State.ExitCode}} OOM={{.State.OOMKilled}} restarts={{.RestartCount}} image={{.Image}}",
             name,
         )
         command("docker", "logs", "--tail", "8", name)
@@ -622,6 +660,11 @@ def main():
     lock = os.open("/opt", os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action in ("prepare-restore", "restore-bundle", "release-restored", "backup-age"):
+            from .restore import manage
+            manage(action, args, Path(sys.argv[0]).resolve())
+            return
+        need(not os.path.lexists(ROOT / ".hc/recovery.pending"), "目标机恢复未验收，禁止运行常规命令")
         if action == "install":
             archive = Path(sys.argv[0]).resolve()
             need(
@@ -661,7 +704,11 @@ def main():
             from .offhost import export_bundle
 
             need(len(args) == 1, "用法: sh cloud.sh export-bundle <异机导出暂存目录>")
-            export_bundle(args[0])
+            result = export_bundle(args[0])
+            import time
+            receipt = ROOT / ".hc/last-export"
+            need(not receipt.is_symlink(), "导出记录路径异常")
+            receipt.write_text(json.dumps({"time": int(time.time()), "sha256": result["bundle_sha256"]}))
             return
         slot = args[0].lower() if args else ""
         if action == "status":

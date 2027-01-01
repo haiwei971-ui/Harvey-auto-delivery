@@ -207,13 +207,8 @@ def snapshot_seat_volume(seat_root: Path, slot: str, data_key: str) -> tuple[dic
         db.key = data_key.encode("utf-8")
         db.cipher = Fernet(db.key)
         try:
-            snap = backup_store.create(db, "manual")
-            snap_path = backup_store.location(db, snap["name"])
-            try:
-                files[f"seats/{slot}/{mode}/{snap['name']}"] = snap_path.read_bytes()
-            finally:
-                # Do not accumulate a new full manual copy on every off-host export.
-                snap_path.unlink(missing_ok=True)
+            snap, payload = backup_store.create(db, "manual", transient=True)
+            files[f"seats/{slot}/{mode}/{snap['name']}"] = payload
             seat_summary["databases"][mode] = {
                 "snapshot": snap["name"],
                 "orders": snap["orders"],

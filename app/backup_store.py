@@ -4,6 +4,7 @@ import fcntl
 import hmac
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -16,6 +17,45 @@ MAGIC = b"HarveyDB1"
 NAME = r"(?:auto|manual|upgrade|rollback)-[0-9]{19}-[0-9a-f]{8}\.hdb"
 BLOCK = 1024 * 1024
 KEEP = 7
+LIMITS = {"manual": 10, "upgrade": 3, "rollback": 3}
+MAX_BYTES = 384 * BLOCK    # per database
+RESERVE = 4 * 1024 * BLOCK
+
+
+class CapacityError(ValueError):
+    pass
+
+
+def budget(db, rows, kind, size, *, transient=False, protect=""):
+    # Reserve space for all five concurrent writers and the source WAL.
+    if shutil.disk_usage(db.root).free < RESERVE + 5 * 3 * (size + BLOCK):
+        raise CapacityError("数据盘余量不足，保留原有快照，请联系运营人员")
+    if transient:
+        return []
+    own = [r for r in rows if r["kind"] == kind]
+    if kind == "manual" and len(own) >= LIMITS[kind]:
+        raise CapacityError("手动备份已达 10 份，请先下载并确认删除较早的手动快照")
+    # Never evict a restore input or a snapshot from another category.
+    limit = KEEP if kind == "auto" else LIMITS[kind]
+    keep = {r["name"] for r in own[:limit - 1]} | {protect}
+    victims = {r["name"] for r in own if r["name"] not in keep}
+    if sum(r["size"] for r in rows if r["name"] not in victims) + size > MAX_BYTES:
+        raise CapacityError("单库快照超出 384 MiB，请核对容量，原快照保持不变")
+    return victims
+
+
+def remove_manual(db, name):
+    with exclusive(db):
+        path = location(db, name)
+        rows = [r for r in inventory(db) if r["kind"] == "manual"]
+        if not name.startswith("manual-") or len(rows) < 2 or rows[0]["name"] == name:
+            raise CapacityError("只能删除较早的手动快照，须保留最近一次可恢复的备份")
+        with tempfile.TemporaryDirectory(dir=db.root) as tmp:
+            decrypt(db, location(db, rows[0]["name"]), Path(tmp) / "verify.db")
+        path.unlink()
+        sync_folder(path.parent)
+        return {"removed": True}
+
 SCHEMA_VERSION = 202
 COMPATIBLE_SCHEMA_VERSIONS = frozenset({0, 201, 202})
 
@@ -224,7 +264,7 @@ def verify(db, name):
         return decrypt(db, location(db, name), Path(tmp) / "verify.db")
 
 
-def create(db, kind="manual"):
+def create(db, kind="manual", *, transient=False, protect=""):
     if kind not in ("manual", "auto", "rollback", "upgrade"):
         raise ValueError()
     with exclusive(db), tempfile.TemporaryDirectory(dir=db.root) as tmp:
@@ -234,6 +274,14 @@ def create(db, kind="manual"):
         ):
             return
         path = (db.root / "store.db").absolute()
+        rows = inventory(db)
+        estimate = path.stat().st_size
+        wal = Path(str(path) + "-wal")
+        try:
+            estimate += wal.stat().st_size
+        except FileNotFoundError:
+            pass
+        budget(db, rows, kind, estimate, transient=transient, protect=protect)
         snap = Path(tmp) / "snap.db"
         deadline = time.monotonic() + 150
 
@@ -253,10 +301,14 @@ def create(db, kind="manual"):
         snap.unlink()
         if decrypt(db, stage, snap) != result:
             raise ValueError("快照复核失败")
+        victims = budget(db, rows, kind, stage.stat().st_size, transient=transient, protect=protect)
+        if transient:
+            return dict(name=name, **result), stage.read_bytes()
         dest = folder(db)
         os.replace(stage, dest / name)
         sync_folder(dest)
-        if kind == "auto":
-            for r in [r for r in inventory(db) if r["kind"] == "auto"][KEEP:]:
-                location(db, r["name"]).unlink()
+        for victim in victims:
+            location(db, victim).unlink()
+        if victims:
+            sync_folder(dest)
         return dict(name=name, **result)
