@@ -14,11 +14,11 @@ from pathlib import Path
 
 from . import manager as m
 
-VERSION = "0.2.2"
-BUILD = "0.2.2-beta.5"
+from app import BUILD, VERSION
 
 # Bind each accepted same-version build to its own distributed manifest.
 PRIOR_BUILDS = {
+    "0.2.2-beta.5": "c6762fdc00c5ae312676061bd3abc38c68f8c000637b684355ea0e017b604205",
     "0.2.2-beta.4": "08c8cab35a23fdae7dcbd41dea78a4a2f17febff89fcdc486e550ff3a07fe4fc",
     "0.2.2-beta.3": "84962b00eb114f067a9bfcd23e4cb54f2f23173c589cacd64d0faac91bf5026a",
     "0.2.2-beta.1": "ff38c56b22a616b8d44bf39e8c8348922dbb37202d4d714197adf148a61d0d7a",
@@ -449,7 +449,7 @@ def preflight_modern(src_version: str):
             not marker.is_symlink() and marker.is_file()
             and not manifest.is_symlink() and manifest.is_file()
             and PRIOR_BUILDS.get(marker.read_text().strip()) == manifest.read_text().strip(),
-            "仅支持已核实的 0.2.2-beta.1、beta.2、beta.3 或 beta.4 构建，禁止重复升级或降级",
+            "仅支持已核实的 0.2.2-beta.1、beta.2、beta.3、beta.4 或 beta.5 构建，禁止重复升级或降级",
         )
     m.need(not Path(".env").exists(), "存在非预期 .env 文件，停止升级")
     check_base_files()
