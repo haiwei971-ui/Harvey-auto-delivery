@@ -37,7 +37,7 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None, user="0:0"):
     cmd = [
         "docker",
         "run",
-        "--rm", "-i", "--pull=never",
+        "--rm", "--pull=never",
         "--network",
         "none",
         "--read-only",
@@ -50,6 +50,9 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None, user="0:0"):
         "--tmpfs",
         "/tmp:size=64m,nosuid,nodev,mode=1777",
     ]
+    # Snapshot workers must not depend on EOF from an attached Docker client.
+    if secret_stdin:
+        cmd.append("-i")
     if env_file:
         cmd += ["--env-file", str(env_file)]
     for mount in mounts:
@@ -57,7 +60,8 @@ def _run_container(args, secret_stdin="", mounts=(), env_file=None, user="0:0"):
     cmd += [m.IMAGE, "python", "-I", "-c", CONTAINER_ENTRY, *args]
     proc = subprocess.run(
         cmd,
-        input=(secret_stdin + "\n") if secret_stdin else "",
+        stdin=None if secret_stdin else subprocess.DEVNULL,
+        input=(secret_stdin + "\n") if secret_stdin else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
