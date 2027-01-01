@@ -10,7 +10,7 @@ COPY app/ app/
 COPY web/ web/
 COPY LICENSE deploy/healthcheck.sh ./
 # Cache imports once in the image. Runtime filesystems stay read-only.
-RUN python -E -c "import app.edge, app.worker, uvicorn.protocols.http.h11_impl" && chmod -R a+rX /srv/app /srv/web /srv/LICENSE /srv/healthcheck.sh
+RUN python -E -c "import app.edge, app.worker, uvicorn.protocols.http.h11_impl" && chmod -R a+rX /srv/app /srv/web /srv/LICENSE /srv/healthcheck.sh /srv/requirements.txt
 USER harvey
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=8s --start-period=300s --start-interval=10s --retries=3 \
