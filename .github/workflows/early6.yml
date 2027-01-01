@@ -1,0 +1,81 @@
+name: Early switch rehearsal
+on:
+  push:
+    branches: [lab/early6-mock-only]
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build two clean mock releases
+        run: |
+          set -euo pipefail
+          python3 -V
+          docker version -f '{{.Server.Version}}'
+          docker compose version
+          python3 -I cloud/build.py
+          mkdir "$RUNNER_TEMP/old"
+          git archive d1bba66f5849c531385e2a36465a576ebdad44cb | tar -x -C "$RUNNER_TEMP/old"
+          python3 -I "$RUNNER_TEMP/old/cloud/build.py"
+          sha256sum Harvey*.zip "$RUNNER_TEMP/old/"*.zip
+          if test -e early6.py; then python3 -m py_compile early6.py && sha256sum early6.py; fi
+      - name: Disposable cohost and old seven containers
+        run: |
+          set -euo pipefail
+          test ! -e /opt/harvey-cloud-020
+          base=$(awk 'NR==1{print $2}' Dockerfile)
+          docker run -d --name harvey-web-delivery-1 --label com.docker.compose.project=harvey-web \
+            --label com.docker.compose.service=delivery -p 127.0.0.1:8000:8000 \
+            --health-cmd 'test -f /tmp/healthz' --health-interval=4s "$base" \
+            sh -c 'cd /tmp && echo "{\"ok\":true}" >healthz && exec python -m http.server 8000'
+          docker run -d --network none --name harveycloud020-tunnel "$base" sleep 1800
+          sudo python3 -IB "$RUNNER_TEMP/old/Harvey-Cloud-0.2.0-beta.1.zip" install
+          sudo sh /opt/harvey-cloud-020/cloud.sh watch
+          docker ps --format '{{.Names}} {{.Status}}'
+      - name: Stage synthetic timers and reject unsafe inputs
+        if: hashFiles('early6.py') != ''
+        run: |
+          set -euo pipefail
+          d=20990505
+          sudo install -m 600 early6.py /root/early6.py
+          sudo install -m 600 Harvey-Cloud-0.2.2-beta.6.zip /root/
+          sudo systemd-run --unit=harvey-cloud-022-watch-$d --remain-after-exit /usr/bin/docker wait harveycloud020-watch
+          for t in auto preflight; do
+            sudo systemd-run --unit=harvey-cloud-022-beta6-$t-$d --on-active=30m --remain-after-exit /bin/false
+          done
+          cid=$(docker inspect -f '{{.Id}}' harveycloud020-watch)
+          if sudo python3 -IBu /root/early6.py switch $d aaaaaaaaaaaa; then exit 1; fi
+          sudo touch /opt/harvey-cloud-020/.hc/live.json
+          if sudo python3 -IBu /root/early6.py switch $d "$cid"; then exit 1; fi
+          sudo unlink /opt/harvey-cloud-020/.hc/live.json
+          for t in auto preflight; do systemctl is-active harvey-cloud-022-beta6-$t-$d.timer; done
+          systemctl is-active harvey-cloud-022-watch-$d.service
+          docker logs harveycloud020-watch
+      - name: Upgrade, stress and start a fresh observation
+        if: hashFiles('early6.py') != ''
+        run: |
+          set -euo pipefail
+          cid=$(docker inspect -f '{{.Id}}' harveycloud020-watch)
+          sudo python3 -IBu /root/early6.py switch 20990505 "$cid"
+          sudo grep -Fx '0.2.2-beta.6' /opt/harvey-cloud-020/.hc/build
+          test "$(docker inspect -f '{{.Id}}' harveycloud020-watch)" != "$cid"
+          test "$(docker inspect -f '{{.State.Status}}' "$cid")" = exited
+          for t in auto preflight; do
+            if systemctl is-active -q harvey-cloud-022-beta6-$t-20990505.timer; then exit 1; fi
+          done
+          if systemctl is-active -q harvey-cloud-022-watch-20990505.service; then exit 1; fi
+          if sudo python3 -IBu /root/early6.py switch 20990505 "$cid"; then exit 1; fi
+          sudo sh /opt/harvey-cloud-020/cloud.sh report
+          sha256sum early6.py
+      - name: Diagnostic summary
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          sudo ls -l /opt/harvey-cloud-020/.hc/watch-history/ || true
+          free -m
