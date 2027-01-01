@@ -367,6 +367,15 @@ def stress(baseline):
             '--tmpfs','/data:rw,size=8m,nosuid,nodev,uid=10001,gid=10001,mode=0700',
             image,'python','-B','-u','-']
     started = time.monotonic()
+    probes = set()
+    cloud_ids = [row[0] for row in baseline[2:]]
+    def sample():
+        return {(r['Id'],x['Start'],x['ExitCode']) for r in inspect(*cloud_ids)
+                for x in r['State']['Health']['Log']}
+    existing = sample()
+    def review():
+        probes.update(sample() - existing)
+        need(all(x[2] == 0 for x in probes), 'Docker health probe failed during stress')
     log = STATE / (name + '.log')
     floor = m.available()
     with tempfile.TemporaryFile() as payload, log.open('xb') as f:
@@ -381,6 +390,7 @@ def stress(baseline):
                     floor = min(floor, m.available())
                     need(floor >= 256 and time.monotonic()-started < 430, 'load safety limit')
                     need(fleet() == baseline, 'live fleet changed during synthetic load')
+                    review()
                     m.health(8000)
                     m.health(18721, 'portal')
                     m.health(18722, 'stores','/stores')
@@ -393,7 +403,11 @@ def stress(baseline):
     need(process.returncode == 0 and 'LAB_OK' in s and 'HTTP_OK 800 ' in s and
          'COLD_READY_SEC' in s, 'stress failed: ' + str(log))
     need(installed() == baseline, 'fleet changed')
-    write('stress.json', dict(log=str(log), sampled_min_available_mib=floor))
+    review()
+    counts = [sum(x[0] == cid for x in probes) for cid in cloud_ids]
+    need(min(counts)>0, 'missing Docker probe samples')
+    print('PROBES_OK', counts, 'MIN_AVAILABLE_MIB', floor, flush=True)
+    write('stress.json', dict(log=str(log), probes=sorted(probes), sampled_min_available_mib=floor))
     say('BETA6_LOAD_OK')
 
 
