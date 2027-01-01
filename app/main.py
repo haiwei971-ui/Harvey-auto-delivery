@@ -676,6 +676,8 @@ def create_app(config=None, client=None, workers=True, store=None):
         require_master(request)
         try:
             return await asyncio.to_thread(fn, svc.db, *args)
+        except backup_store.CapacityError as exc:
+            raise HTTPException(409, str(exc)) from None
         except BlockingIOError:
             raise HTTPException(409, "备份任务正在执行") from None
         except Exception:
@@ -690,6 +692,10 @@ def create_app(config=None, client=None, workers=True, store=None):
     @api.post("/backups/{name}/verify")
     async def verify_backup(name: str, request: Request, svc=service_dep):
         return await backup_action(request, svc, backup_store.verify, name)
+
+    @api.post("/backups/{name}/remove")
+    async def remove_backup(name: str, request: Request, svc=service_dep):
+        return await backup_action(request, svc, backup_store.remove_manual, name)
 
     @api.post("/backups/{name}/download")
     async def download(name: str, request: Request, svc=service_dep):
