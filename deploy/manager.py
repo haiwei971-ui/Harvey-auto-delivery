@@ -18,7 +18,7 @@ from .original import discover
 
 ROOT = Path("/opt/harvey-cloud-020")
 VERSION = "0.2.2"
-BUILD = "0.2.2-beta.4"
+BUILD = "0.2.2-beta.5"
 IMAGE = f"harveycloud-beta:{VERSION}"
 PROJECT = "harveycloud020"
 DOMAIN = os.environ.get("HC_DOMAIN", "").strip().lower()
@@ -97,6 +97,18 @@ def dc(*args, tls=False, plan=None, **kwargs):
         *files,
         *args,
         **kwargs,
+    )
+
+
+# Cover slow cold boots without weakening the running probe or accepting partial readiness.
+START_WAIT = 420
+
+
+def up_wait(*args):
+    dc(
+        "up", "-d", "--wait", "--wait-timeout", str(START_WAIT),
+        "--no-build", "--pull", "never", *args,
+        timeout=START_WAIT + 90,
     )
 
 
@@ -329,16 +341,7 @@ def start(mark):
     free_ports(18721, 18722)
     ensure_original(mark)
     try:
-        dc(
-            "up",
-            "-d",
-            "--wait",
-            "--wait-timeout",
-            "180",
-            "--no-build",
-            *ALL,
-            timeout=250,
-        )
+        up_wait(*ALL)
         status()
         ensure_original(mark)
     except BaseException:
@@ -423,20 +426,7 @@ def apply_slot(slot, data, mark):
     prior = json.loads(old)["services"].get(slot) if old is not None else None
 
     def switch(target):
-        dc(
-            "up",
-            "-d",
-            "--wait",
-            "--wait-timeout",
-            "150",
-            "--no-build",
-            "--pull",
-            "never",
-            "--force-recreate",
-            "--no-deps",
-            slot,
-            timeout=210,
-        )
+        up_wait("--force-recreate", "--no-deps", slot)
         # Check the actual mode inside this service without printing credentials.
         code = (
             "import os,sys; e=os.environ; live=bool(e.get('HC_SELLER')); "
