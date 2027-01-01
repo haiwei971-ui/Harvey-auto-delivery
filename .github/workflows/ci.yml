@@ -3,7 +3,7 @@ on:
   push:
     branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/cloud-0.2.2"]
   workflow_dispatch:
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           python -I cloud/build.py
-          archive=Harvey-Cloud-0.2.2-beta.5.zip
+          archive=$(python -c 'from app import BUILD; print(f"Harvey-Cloud-{BUILD}.zip")')
           python -I "$archive" --help
           mkdir "$RUNNER_TEMP/cloud"
           unzip -q "$archive" -d "$RUNNER_TEMP/cloud"
@@ -59,7 +59,7 @@ jobs:
           import unittest
           loader = unittest.defaultTestLoader
           suite = loader.discover("tests")
-          for module, minimum in (("test_audit_regression", 8), ("test_withdrawal", 8), ("test_cloud_deploy", 8), ("test_022", 22), ("test_offhost_cli", 2), ("test_healthcheck", 5)):
+          for module, minimum in (("test_audit_regression", 8), ("test_withdrawal", 8), ("test_cloud_deploy", 8), ("test_022", 22), ("test_offhost_cli", 2), ("test_healthcheck", 5), ("test_beta6", 8)):
               if loader.loadTestsFromName(module).countTestCases() < minimum:
                   raise SystemExit(f"Missing regression cases in {module}")
           result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -88,7 +88,7 @@ jobs:
               docker compose -f compose.https.yml config --quiet
               docker build -t harveycloud-beta:0.2.2 .
               docker run --rm --network none harveycloud-beta:0.2.2 python -I -c 'import sys; sys.path.insert(0,"/srv"); from app import edge, worker, cloud_watch, offhost_crypto'
-              docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 \
+              docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:mode=1777,size=6g \
                 -v "$PWD:/checks:ro" -w /checks -e PYTHONPATH=/checks:/checks/tests \
                 harveycloud-beta:0.2.2 python -B -m unittest -v test_offhost_cli test_healthcheck
               ;;
