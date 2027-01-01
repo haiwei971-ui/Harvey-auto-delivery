@@ -310,7 +310,7 @@ EXTRA = r'''
 
 def bench_code():
     with zipfile.ZipFile(ARCHIVE) as z:
-        test = z.read('tests/cloud_processes.py').decode()
+        test = 'import time\n' + z.read('tests/cloud_processes.py').decode()
         generate = z.read('deploy/generate.py').decode()
     anchor = '            require(len(d["jobs"]) == 1 and d["stock"] == 4)'
     need(test.count(anchor) == 1, 'unexpected harness')
