@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from app import offhost_crypto
 from app.cloud_store import Store
 from app.config import Config
 from app.database import Database
@@ -52,6 +53,20 @@ class BackupCliTests(unittest.TestCase):
         self.assertIn("-i", args)
         self.assertNotIn(secret, " ".join(args))
         self.assertEqual(run.call_args.kwargs["input"], secret + "\n")
+
+    def test_snapshot_workers_neither_attach_nor_read_stdin(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        for args in (["snapshot-seat", "HC01", temp, temp], ["snapshot-ops", temp, temp]):
+            with self.subTest(cmd=args[0]), patch("deploy.offhost.subprocess.run") as run:
+                run.return_value.returncode = 0
+                offhost._run_container(args)
+                self.assertNotIn("-i", run.call_args.args[0])
+                self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertIsNone(run.call_args.kwargs["input"])
+            with (patch.object(sys, "stdin", None), patch.object(sys, "argv", ["worker", *args]),
+                  patch.dict(os.environ, HC_DATA_KEY="test-only"),
+                  patch.object(offhost_crypto, "snapshot_seat_volume", return_value=({}, {}))):
+                offhost_crypto._cli()
 
     def test_full_isolated_export_and_drill(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
