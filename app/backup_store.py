@@ -17,7 +17,7 @@ MAGIC = b"HarveyDB1"
 NAME = r"(?:auto|manual|upgrade|rollback)-[0-9]{19}-[0-9a-f]{8}\.hdb"
 BLOCK = 1024 * 1024
 KEEP = 7
-LIMITS = {"auto": KEEP, "manual": 10, "upgrade": 3, "rollback": 3}
+LIMITS = {"manual": 10, "upgrade": 3, "rollback": 3}
 MAX_BYTES = 384 * BLOCK    # per database
 RESERVE = 4 * 1024 * BLOCK
 
@@ -36,7 +36,8 @@ def budget(db, rows, kind, size, *, transient=False, protect=""):
     if kind == "manual" and len(own) >= LIMITS[kind]:
         raise CapacityError("手动备份已达 10 份，请先下载并确认删除较早的手动快照")
     # Never evict a restore input or a snapshot from another category.
-    keep = {r["name"] for r in own[:LIMITS[kind] - 1]} | {protect}
+    limit = KEEP if kind == "auto" else LIMITS[kind]
+    keep = {r["name"] for r in own[:limit - 1]} | {protect}
     victims = {r["name"] for r in own if r["name"] not in keep}
     if sum(r["size"] for r in rows if r["name"] not in victims) + size > MAX_BYTES:
         raise CapacityError("单库快照超出 384 MiB，请核对容量，原快照保持不变")
