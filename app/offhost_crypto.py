@@ -602,7 +602,6 @@ def verify_offhost_bundle(bundle_path: Path, keys_path: Path, passphrase: str) -
 
 def _cli():
     cmd = sys.argv[1]
-    passphrase = sys.stdin.readline().rstrip("\r\n")
     if cmd == "snapshot-seat":
         slot, seat_dir, out_dir = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
         data_key = os.environ["HC_DATA_KEY"]
@@ -622,6 +621,9 @@ def _cli():
             if file.is_file():
                 shutil.copyfile(file, dest / name)
         return
+    if cmd not in ("assemble", "verify"):
+        raise SystemExit("未知子命令")
+    passphrase = sys.stdin.readline().rstrip("\r\n")
     if cmd == "assemble":
         install, stage, dest = map(Path, sys.argv[2:5])
         result = build_offhost_files(
@@ -631,11 +633,8 @@ def _cli():
             result[key] = Path(result[key]).name
         print(json.dumps(result))
         return
-    if cmd == "verify":
-        res = verify_offhost_bundle(Path(sys.argv[2]), Path(sys.argv[3]), passphrase)
-        print(json.dumps(res, ensure_ascii=False))
-        return
-    raise SystemExit("未知子命令")
+    res = verify_offhost_bundle(Path(sys.argv[2]), Path(sys.argv[3]), passphrase)
+    print(json.dumps(res, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ done
 [[ $header == $'\r' && -n $size ]] && ((size <= 256)) || fail 'bad framing'
 receive -N "$size" body
 # Strict contract for the three FastAPI endpoints. A 200 alone is insufficient.
-prefix='{"ok":true,"version":"0.2.2","build":"0.2.2-beta.4"'
+prefix='{"ok":true,"version":"0.2.2","build":"0.2.2-beta.5"'
 case $body in
     "$prefix"'}'|"$prefix"',"service":"portal"}'|"$prefix"',"service":"ops"}') exit 0 ;;
     *) fail 'unexpected response' ;;

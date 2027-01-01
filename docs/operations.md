@@ -7,19 +7,19 @@
 **请勿对已有目录使用 `install`，不要删除数据卷、`.hc/*.env` 或 `.hc/live.json`。**
 
 - 若当前运行 **0.2.0 模拟环境**：须先等待 72 小时只读观察自然结束（`sh cloud.sh report` 显示 `exited / exit=0`、累计至少 259200 秒、异常 0 次、全部在线），再执行升级。
-- 从 **0.2.1** 或已核实的 **0.2.2-beta.1、0.2.2-beta.2 或 0.2.2-beta.3** 升级前，请让实单卖家关闭自动发货，等待 `sending` 和 `im_ack` 清零，并人工处理 `review` 和 `im_only`。预检失败时先处理提示，不要绕过检查。保留原有配置、各席位最新业务备份及其密钥。0.2.1 尚未提供 `export-bundle`。
+- 从 **0.2.1** 或已核实的 **0.2.2-beta.1、0.2.2-beta.2、0.2.2-beta.3 或 0.2.2-beta.4** 升级前，请让实单卖家关闭自动发货，等待 `sending` 和 `im_ack` 清零，并人工处理 `review` 和 `im_only`。预检失败时先处理提示，不要绕过检查。保留原有配置、各席位最新业务备份及其密钥。0.2.1 尚未提供 `export-bundle`。
 - 已安排 0.2.1-beta.2 后台升级的主机应先等原任务完成，核对原观察报告和实际安装版本。不要并行执行第二个升级任务。
 
 1. 将校验过 SHA-256 的原始 ZIP 上传至 `/root/`，先运行只读预检：
 
 ```bash
-cd /root && python3 -I Harvey-Cloud-0.2.2-beta.4.zip upgrade-check
+cd /root && python3 -I Harvey-Cloud-0.2.2-beta.5.zip upgrade-check
 ```
 
 2. 预检通过后，选择低峰维护窗口执行原地升级：
 
 ```bash
-cd /root && python3 -I Harvey-Cloud-0.2.2-beta.4.zip upgrade
+cd /root && python3 -I Harvey-Cloud-0.2.2-beta.5.zip upgrade
 ```
 
 从 0.2.1 及以上升级时，程序先构建候选镜像，暂停客户和运营入口，等待在途任务排空，再停下工作区。升级器为每个已初始化的模拟库和实单库生成 `upgrade-*.hdb`，解密复核后才切换。每个席位仅迁移当前启用的数据库，保留停用库的结构版本。恢复入口前核对订单、卡密、已使用卡密和手工出库数量。
@@ -31,6 +31,13 @@ cd /root && python3 -I Harvey-Cloud-0.2.2-beta.4.zip upgrade
 从 0.2.2 旧构建升级前必须核对运营容器在 `/data` 挂载可写的 `harveycloud020_ops` 卷，五个工作区也必须使用各自的可写数据卷。0.2.1 的运营容器没有该卷。
 
 3. 升级完成后运行 `cd /opt/harvey-cloud-020 && sh cloud.sh status` 核查 7 个容器和原发货服务。**所有实单席位在升级后默认保持停发（只读监听）**，请运营与卖家核对版本、席位到期时间、库存和待处理订单后，再由卖家人工确认恢复自动发货。旧版程序保留在 `/opt/harvey-before-022-*`。
+
+## 高负载排查
+
+- beta.5 镜像在构建时缓存常用模块。尚未就绪的容器每 10 秒探测一次，启动宽限为 300 秒。首次成功即结束宽限，不必等满 300 秒。之后每 30 秒检查一次，单次上限 8 秒，连续失败 3 次判为不健康。
+- 安装、升级、回退和单席位重建均按每批最多 420 秒等待 Compose 健康确认。外围命令另留 90 秒处理创建与收尾。旧镜像回退时仍使用旧镜像的探针设置。容器退出、提前判为不健康或业务复核失败仍会中断操作。不要重复执行安装或升级。
+- 在安装目录用 `sh cloud.sh status` 查看状态。若入口出现 503，可在该目录运行 `docker compose -f compose.vps.yml logs --since 10m portal | grep 'relay slot='`，只在本机检查。transport 表示连接或传输错误，upstream 表示工作区返回的状态码，maintenance 表示维护拦截。不要外发原始日志、请求正文或令牌。
+- 请求仅在建连失败、尚未发出 HTTP 数据时自动再试一次。只读看板在收到响应头前断连也可再试一次。收到工作区 503 或写请求发送后断连时，入口不会重放。若进入维护，请等维护结束。涉及发货、手工出库或规则变更时，请先核对原订单号、平台回执、发货记录与库存，结果不明时保持停发并人工复核。
 
 ## 发货任务恢复
 
@@ -153,6 +160,8 @@ mkdir -m 700 -p /root/offhost-stage
 sh /opt/harvey-cloud-020/cloud.sh export-bundle /root/offhost-stage
 ```
 
+beta.5 的席位和运营快照容器不再等候标准输入关闭。只有组装和校验时，工具才通过标准输入向容器传递口令。导出过程中若超时，请先检查可用磁盘和容器状态，保留上一次已验证的备份。只有看到离线恢复演练通过，才能把本次导出视为可用。
+
 命令会提示输入至少 16 位的保护口令（不回显），在 `/root/offhost-stage` 生成两个分离文件：`harvey-offhost-*.zip`（含 5 个席位的最新加密数据库快照、AEAD 加密的席位授权与实单映射元数据及 `SHA256SUMS`，**不含任何 `HC_DATA_KEY` 或运营密钥**）与 `harvey-keys-*.hck`（使用 `scrypt` + AES-256-GCM 独立封装的密钥包），并自动在无网络临时环境中完成一次离线解密与 `backup_store.check` 恢复演练。请将这两个文件分别下载到两处不同的异机存储后，删除 VPS 上的导出暂存文件。异机演练可随时运行：
 
 ```bash
@@ -162,7 +171,7 @@ sh /opt/harvey-cloud-020/cloud.sh verify-bundle /path/to/harvey-offhost-*.zip /p
 离线机器可在装好 `requirements.txt` 依赖的 Python 3.12 环境中直接执行原始 ZIP。请指定同一次导出的两个文件，按提示输入口令，核对实单席位和数据库总数。若有一个实单席位，通常应校验六个库。演练只在临时目录启动数据库，不会覆盖在线数据，也不会自动上传备份。
 
 ```bash
-python3 -I Harvey-Cloud-0.2.2-beta.4.zip verify-bundle "$BUNDLE" "$KEYS"
+python3 -I Harvey-Cloud-0.2.2-beta.5.zip verify-bundle "$BUNDLE" "$KEYS"
 ```
 
 beta.2 数据包新增认证清单并包含轮转的审计日志。校验 beta.1 旧包时请另行对照原始哈希。
