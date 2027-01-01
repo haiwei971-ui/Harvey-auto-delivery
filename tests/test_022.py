@@ -367,7 +367,7 @@ class LiveUpgrade021To022Tests(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.enterContext(patch.object(m, "ROOT", self.root))
         self.enterContext(chdir(self.root))
-        self.source = tmp / "Harvey-Cloud-0.2.2-beta.5.zip"
+        self.source = tmp / "Harvey-Cloud-0.2.2-beta.6.zip"
         self.data = {
             "tests/fixture": b"test",
             "Dockerfile": b"FROM python:3.12-slim-bookworm\n",
